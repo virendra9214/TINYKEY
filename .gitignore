@@ -1,0 +1,18 @@
+# Gradle / Android Studio build outputs
+TinyKeyApp/.gradle/
+TinyKeyApp/.kotlin/
+TinyKeyApp/.idea/
+TinyKeyApp/local.properties
+TinyKeyApp/build/
+TinyKeyApp/*/build/
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+
+# Arduino / OS temporary files
+*.bak
+*.tmp
+.DS_Store
+Thumbs.db
