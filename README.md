@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="tinykey_logo.jpeg" alt="TinyKey Logo" width="120" />
+</p>
+
 # TinyKey
 
 **TinyKey** is a keychain-sized retro handheld console, smartwatch companion, and BLE HID media/camera remote built on the **Seeed Studio XIAO ESP32-S3**, paired with a custom **Gasoline Can** 3D-printed enclosure and a native **Kotlin / Jetpack Compose** Android companion app (`TinyKeyApp`).
@@ -32,6 +36,12 @@
 | **Button A (Select / Wake)** | `D10` | `GPIO 9` | Active-LOW to `GND` (external pull-up; wakes from Deep Sleep) |
 | **Button B (Back / Pause)** | `D9` | `GPIO 8` | Active-LOW to `GND` (external pull-up) |
 | **Power** | `BAT+` / `BAT-` | — | 3.7V LiPo (e.g., 802030) soldered directly to XIAO battery pads |
+
+### Free / Empty Pins Available for a Buzzer
+The XIAO ESP32-S3 header exposes 11 GPIO pins (`D0`–`D10`). Eight are used by the OLED and buttons, leaving **3 free pins**:
+- **`D0` (`GPIO 1`) — Recommended for Passive/Active Buzzer**: Clean PWM-capable (`ledc` / `tone()`) pin, free because `HAS_BATTERY_DIVIDER` is `0`.
+- **`D8` (`GPIO 7`) — Also Free**: Clean PWM-capable SPI SCK pin (not used elsewhere).
+- **`D7` (`GPIO 44`) — Free (with USB CDC On Boot = Enabled)**: UART0 RX pin; works as a buzzer pin as long as `USB CDC On Boot = Enabled` stays set.
 
 ---
 

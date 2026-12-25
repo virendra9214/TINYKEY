@@ -17,7 +17,8 @@
         android:name=".TinyKeyApplication"
         android:allowBackup="true"
         android:enableOnBackInvokedCallback="true"
-        android:icon="@drawable/tinykey_white_hero"
+        android:icon="@drawable/tinykey_logo"
+        android:roundIcon="@drawable/tinykey_logo"
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.TinyKey">

@@ -594,16 +594,16 @@ private fun MyTinyKeyScreen(
 
             Box(
                 modifier = Modifier
-                    .size(92.dp)
-                    .clip(CircleShape)
+                    .size(88.dp)
+                    .clip(RoundedCornerShape(22.dp))
                     .background(Color.Black)
-                    .border(1.5.dp, Color(0xFF2C2C2E), CircleShape),
+                    .border(1.5.dp, Color(0xFF2C2C2E), RoundedCornerShape(22.dp)),
                 contentAlignment = Alignment.Center
             ) {
                 Image(
-                    painter = painterResource(id = R.drawable.tinykey_white_hero),
-                    contentDescription = "TinyKey White",
-                    contentScale = ContentScale.Crop,
+                    painter = painterResource(id = R.drawable.tinykey_logo),
+                    contentDescription = "TinyKey Logo",
+                    contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize()
                 )
             }
