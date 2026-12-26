@@ -1,0 +1,102 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="200dp"
+    android:height="200dp"
+    android:viewportWidth="200"
+    android:viewportHeight="200">
+    <!-- Soft subtle radar backdrop -->
+    <path
+        android:fillColor="#161618"
+        android:pathData="M100,10 A90,90 0 1,1 99.9,10 Z" />
+
+    <!-- TinyKey positioned 20 cm above phone upper edge -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF9F0A"
+        android:strokeWidth="2.2"
+        android:pathData="M100,12 A6,6 0 1,1 99.9,12 Z" />
+    <path
+        android:fillColor="#222226"
+        android:strokeColor="#30D158"
+        android:strokeWidth="2.4"
+        android:strokeLineJoin="round"
+        android:pathData="M93,24 L114,24 Q119,24 119,29 L119,65 Q119,70 114,70 L86,70 Q81,70 81,65 L81,34 Z" />
+    <!-- TinyKey OLED screen -->
+    <path
+        android:fillColor="#0C1912"
+        android:strokeColor="#30D158"
+        android:strokeWidth="1.6"
+        android:pathData="M86,36 L114,36 L114,48 L86,48 Z" />
+    <!-- TinyKey D-Pad & A/B buttons -->
+    <path android:fillColor="#FFD60A" android:pathData="M93,53 A2,2 0 1,1 92.9,53 Z" />
+    <path android:fillColor="#FFD60A" android:pathData="M93,63 A2,2 0 1,1 92.9,63 Z" />
+    <path android:fillColor="#FFD60A" android:pathData="M88,58 A2,2 0 1,1 87.9,58 Z" />
+    <path android:fillColor="#FFD60A" android:pathData="M98,58 A2,2 0 1,1 97.9,58 Z" />
+    <path android:fillColor="#30D158" android:pathData="M110,55 A2.5,2.5 0 1,1 109.9,55 Z" />
+    <path android:fillColor="#0A84FF" android:pathData="M110,63 A2.5,2.5 0 1,1 109.9,63 Z" />
+
+    <!-- Dashed 20 cm distance guide between TinyKey and Phone upper side -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF9F0A"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:pathData="M100,74 L100,82 M100,88 L100,96 M100,118 L100,126" />
+    <!-- Top arrow head pointing to TinyKey -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF9F0A"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M94,80 L100,73 L106,80" />
+    <!-- Bottom arrow head pointing to Phone upper edge -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF9F0A"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M94,121 L100,128 L106,121" />
+
+    <!-- "20 cm" pill badge outline -->
+    <path
+        android:fillColor="#2C2C2E"
+        android:strokeColor="#FF9F0A"
+        android:strokeWidth="1.6"
+        android:pathData="M74,98 L126,98 Q131,98 131,103 L131,111 Q131,116 126,116 L74,116 Q69,116 69,111 L69,103 Q69,98 74,98 Z" />
+    <!-- Stylized "20 cm" vector glyph marks centered inside badge -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.7"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M82,104.5 L87,104.5 L87,107 L82,109.5 L87,109.5 M92,104.5 L96,104.5 L96,109.5 L92,109.5 Z M106,105 L103,105 L103,109.5 L106,109.5 M110,109.5 L110,105 L113,107 L116,105 L116,109.5" />
+
+    <!-- Smartphone silhouette at bottom with highlighted UPPER EDGE -->
+    <path
+        android:fillColor="#1C1C1E"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.4"
+        android:strokeLineJoin="round"
+        android:pathData="M76,132 L124,132 Q130,132 130,138 L130,184 Q130,190 124,190 L76,190 Q70,190 70,184 L70,138 Q70,132 76,132 Z" />
+    <!-- Highlighted upper side bar of phone -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF9F0A"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M76,132 L124,132" />
+    <!-- Phone speaker / front camera pill -->
+    <path
+        android:fillColor="#8E8E93"
+        android:pathData="M91,137 L109,137 Q111,137 111,138.5 Q111,140 109,140 L91,140 Q89,140 89,138.5 Q89,137 91,137 Z" />
+    <!-- Phone upward arrow showing "upper side" direction -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#0A84FF"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M100,172 L100,152 M93,159 L100,151 L107,159" />
+</vector>

@@ -3,6 +3,8 @@ package com.tinykey.companion
 import android.app.Application
 import android.content.Context
 import android.content.pm.ApplicationInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -11,6 +13,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 
 class TinyKeyApplication : Application() {
 
@@ -29,6 +32,11 @@ class TinyKeyApplication : Application() {
 
     private val _tickMs = MutableStateFlow(System.currentTimeMillis())
     val tickMs: StateFlow<Long> = _tickMs
+
+    val preloadedFacePreviews = ConcurrentHashMap<WatchFaceStyle, Bitmap>()
+    @Volatile
+    var preloadedDeviceBody: Bitmap? = null
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -59,9 +67,12 @@ class TinyKeyApplication : Application() {
         }
 
         appScope.launch(Dispatchers.Default) {
-            // Pre-warm initial preset OLED thumbnails so My Faces & Face Maker render immediately
-            listOf(WatchFaceStyle.DIGITAL, WatchFaceStyle.ANALOG, WatchFaceStyle.FLIP, WatchFaceStyle.CLASSIC).forEach { fs ->
-                OledBitmapEngine.renderWatchFacePreview(fs, HomeAnimStyle.NONE, false, null)
+            // Decode high-res device preview chassis and pre-warm ALL 16 watch face thumbnails in RAM
+            preloadedDeviceBody = runCatching {
+                BitmapFactory.decodeResource(resources, R.drawable.tinykey_white_front)
+            }.getOrNull()
+            WatchFaceStyle.entries.forEach { fs ->
+                preloadedFacePreviews[fs] = OledBitmapEngine.renderWatchFacePreview(fs, HomeAnimStyle.NONE, false, null)
             }
             while (true) {
                 delay(250)

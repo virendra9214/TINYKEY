@@ -1,5 +1,6 @@
 package com.tinykey.companion
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
@@ -14,11 +15,13 @@ import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
 import android.util.Log
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.util.TimeZone
@@ -55,11 +58,36 @@ class TinyKeyBleManager(private val context: Context) {
     private val _bondedDevice = MutableStateFlow(false)
     val bondedDevice: StateFlow<Boolean> = _bondedDevice
 
+    private val _findKeyRinging = MutableStateFlow(false)
+    val findKeyRinging: StateFlow<Boolean> = _findKeyRinging
+
+    private val _rssi = MutableStateFlow<Int?>(null)
+    val rssi: StateFlow<Int?> = _rssi
+
+    private val _tinyKeyRssi = MutableStateFlow<Int?>(null)
+    val tinyKeyRssi: StateFlow<Int?> = _tinyKeyRssi
+
+    private val _dualSignalActive = MutableStateFlow(false)
+    val dualSignalActive: StateFlow<Boolean> = _dualSignalActive
+
+    private var rssiPollingActive = false
+    private val rssiPollRunnable = object : Runnable {
+        override fun run() {
+            if (!rssiPollingActive) return
+            val g = gatt
+            if (g != null && _connState.value == ConnState.CONNECTED) {
+                g.readRemoteRssi()
+            }
+            mainHandler.postDelayed(this, 220L)
+        }
+    }
+
     private val _discoveredNames = MutableStateFlow<List<BluetoothDevice>>(emptyList())
     val discoveredNames: StateFlow<List<BluetoothDevice>> = _discoveredNames
 
     var onRemoteRemindersReceived: ((String) -> Unit)? = null
     var onCommandReceived: ((String) -> Unit)? = null
+    var onReadyForSync: (() -> Unit)? = null
 
     private data class QueuedWrite(
         val ch: BluetoothGattCharacteristic,
@@ -76,6 +104,7 @@ class TinyKeyBleManager(private val context: Context) {
     private var writeInFlight = false
     private var descriptorInFlight = false
     private var scanActive = false
+    private var manualDisconnect = false
 
     private var pendingAutoSync: (() -> Unit)? = null
 
@@ -105,7 +134,27 @@ class TinyKeyBleManager(private val context: Context) {
         }
     }
 
+    fun hasConnectPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    fun tryAutoConnectIfPermitted() {
+        if (manualDisconnect) return
+        if (_connState.value != ConnState.DISCONNECTED) return
+        if (!hasConnectPermission()) return
+        val ad = adapter ?: return
+        if (!ad.isEnabled) return
+        val bonded = ad.bondedDevices?.firstOrNull { (it.name ?: "").contains("TinyKey", ignoreCase = true) } ?: return
+        _bondedDevice.value = true
+        connectDevice(bonded, autoConnect = true)
+    }
+
     fun startScanAndConnect(onReadySync: (() -> Unit)? = null) {
+        manualDisconnect = false
         pendingAutoSync = onReadySync
         val ad = adapter
         if (ad == null || !ad.isEnabled) {
@@ -156,7 +205,7 @@ class TinyKeyBleManager(private val context: Context) {
         } catch (_: Exception) { }
     }
 
-    fun connectDevice(device: BluetoothDevice) {
+    fun connectDevice(device: BluetoothDevice, autoConnect: Boolean = false) {
         stopScan()
         gatt?.close()
         writeQueue.clear()
@@ -164,7 +213,7 @@ class TinyKeyBleManager(private val context: Context) {
         writeInFlight = false
         descriptorInFlight = false
         _connState.value = ConnState.CONNECTING
-        _statusLog.value = "Connecting to ${device.name ?: device.address}..."
+        _statusLog.value = if (autoConnect) "Auto-connecting TinyKey..." else "Connecting to ${device.name ?: device.address}..."
         _bondedDevice.value = (device.bondState == BluetoothDevice.BOND_BONDED)
 
         // Bond automatically so Android activates system HID Input profile (works with app closed)
@@ -175,10 +224,11 @@ class TinyKeyBleManager(private val context: Context) {
                 Log.w(TAG, "createBond note: ${e.message}")
             }
         }
-        gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        gatt = device.connectGatt(context, autoConnect, gattCallback, BluetoothDevice.TRANSPORT_LE)
     }
 
     fun disconnect() {
+        manualDisconnect = true
         stopScan()
         gatt?.disconnect()
         gatt?.close()
@@ -188,6 +238,11 @@ class TinyKeyBleManager(private val context: Context) {
         writeInFlight = false
         descriptorInFlight = false
         _connState.value = ConnState.DISCONNECTED
+        _findKeyRinging.value = false
+        _dualSignalActive.value = false
+        _rssi.value = null
+        _tinyKeyRssi.value = null
+        stopRssiPolling()
         _statusLog.value = "Disconnected"
     }
 
@@ -220,6 +275,11 @@ class TinyKeyBleManager(private val context: Context) {
                     if (!mtuReq) g.discoverServices()
                 } else {
                     _connState.value = ConnState.DISCONNECTED
+                    _findKeyRinging.value = false
+                    _dualSignalActive.value = false
+                    _rssi.value = null
+                    _tinyKeyRssi.value = null
+                    stopRssiPolling()
                     _statusLog.value = "Disconnected (status=$status)"
                     writeQueue.clear()
                     activeWrite = null
@@ -227,6 +287,9 @@ class TinyKeyBleManager(private val context: Context) {
                     descriptorInFlight = false
                     g.close()
                     if (gatt === g) gatt = null
+                    if (!manualDisconnect) {
+                        mainHandler.postDelayed({ tryAutoConnectIfPermitted() }, 1500)
+                    }
                 }
             }
         }
@@ -279,6 +342,7 @@ class TinyKeyBleManager(private val context: Context) {
             if (descriptorQueue.isEmpty()) {
                 descriptorInFlight = false
                 runPendingAutoSync()
+                onReadyForSync?.invoke()
                 pumpQueue()
                 return
             }
@@ -302,6 +366,7 @@ class TinyKeyBleManager(private val context: Context) {
                         descriptorInFlight = false
                         descriptorQueue.clear()
                         runPendingAutoSync()
+                        onReadyForSync?.invoke()
                         pumpQueue()
                     }
                 }, 1200)
@@ -323,7 +388,7 @@ class TinyKeyBleManager(private val context: Context) {
             val txt = value.toString(Charsets.UTF_8)
             when (characteristic.uuid) {
                 CH_REM -> mainHandler.post { onRemoteRemindersReceived?.invoke(txt) }
-                CH_CMD -> mainHandler.post { onCommandReceived?.invoke(txt) }
+                CH_CMD -> mainHandler.post { handleCmdNotify(txt) }
             }
         }
 
@@ -334,9 +399,23 @@ class TinyKeyBleManager(private val context: Context) {
                 val txt = characteristic.value?.toString(Charsets.UTF_8) ?: return
                 when (characteristic.uuid) {
                     CH_REM -> mainHandler.post { onRemoteRemindersReceived?.invoke(txt) }
-                    CH_CMD -> mainHandler.post { onCommandReceived?.invoke(txt) }
+                    CH_CMD -> mainHandler.post { handleCmdNotify(txt) }
                 }
             }
+        }
+
+        private fun handleCmdNotify(txt: String) {
+            val clean = txt.trim()
+            if (clean.startsWith("RSSI:", ignoreCase = true)) {
+                Log.d(TAG, "Return $clean")
+                clean.substringAfter(":").trim().toIntOrNull()?.let { _tinyKeyRssi.value = it }
+                return
+            }
+            when (clean.uppercase()) {
+                "KEY_RING" -> _findKeyRinging.value = true
+                "KEY_STOP" -> _findKeyRinging.value = false
+            }
+            onCommandReceived?.invoke(txt)
         }
 
         override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
@@ -353,6 +432,24 @@ class TinyKeyBleManager(private val context: Context) {
                 pumpQueue()
             }
         }
+
+        override fun onReadRemoteRssi(g: BluetoothGatt, rssi: Int, status: Int) {
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                mainHandler.post { _rssi.value = rssi }
+            }
+        }
+    }
+
+    fun startRssiPolling() {
+        if (rssiPollingActive) return
+        rssiPollingActive = true
+        mainHandler.removeCallbacks(rssiPollRunnable)
+        mainHandler.post(rssiPollRunnable)
+    }
+
+    fun stopRssiPolling() {
+        rssiPollingActive = false
+        mainHandler.removeCallbacks(rssiPollRunnable)
     }
 
     private fun enqueueWrite(charUuid: UUID, data: ByteArray, successLabel: String? = null) {
@@ -407,7 +504,7 @@ class TinyKeyBleManager(private val context: Context) {
         }
     }
 
-    fun syncTime() {
+    fun syncTime(silent: Boolean = false) {
         val nowSec = (System.currentTimeMillis() / 1000L).toInt()
         val tzMin = (TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000L).toInt()
         val buf = byteArrayOf(
@@ -418,8 +515,8 @@ class TinyKeyBleManager(private val context: Context) {
             (tzMin and 0xFF).toByte(),
             ((tzMin shr 8) and 0xFF).toByte()
         )
-        _statusLog.value = "Syncing time..."
-        enqueueWrite(CH_TIME, buf, "Time synced to TinyKey")
+        if (!silent) _statusLog.value = "Syncing time..."
+        enqueueWrite(CH_TIME, buf, if (silent) null else "Time synced to TinyKey")
     }
 
     fun syncFaceConfig(face: WatchFaceStyle, anim: HomeAnimStyle, use24h: Boolean, extraGamesMask: Int) {
@@ -491,5 +588,24 @@ class TinyKeyBleManager(private val context: Context) {
 
     fun syncExtraGames(mask: Int) {
         enqueueWrite(CH_GAMES, byteArrayOf((mask and 0x0F).toByte()), "Updated bonus games")
+    }
+
+    fun sendFindKeyCommand(ring: Boolean) {
+        _findKeyRinging.value = ring
+        val cmd = if (ring) "KEY_RING" else "KEY_STOP"
+        enqueueWrite(
+            CH_CMD,
+            cmd.toByteArray(Charsets.UTF_8),
+            if (ring) "Ringing TinyKey" else "Stopped TinyKey"
+        )
+    }
+
+    fun setDualFinderEnabled(enabled: Boolean) {
+        _dualSignalActive.value = enabled
+        if (!enabled) _tinyKeyRssi.value = null
+        if (_connState.value == ConnState.CONNECTED) {
+            val cmd = if (enabled) "RSSI_ON" else "RSSI_OFF"
+            enqueueWrite(CH_CMD, cmd.toByteArray(Charsets.UTF_8))
+        }
     }
 }

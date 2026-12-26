@@ -74,6 +74,9 @@
 #define PIN_I2C_SDA  D4   // GPIO 5
 #define PIN_I2C_SCL  D5   // GPIO 6
 
+// Passive/Piezo Buzzer on D0 (GPIO 1)
+#define PIN_BUZZER          D0  // GPIO 1 (LEDC PWM tone output)
+
 // Set to 1 if an external 1:1 voltage divider (2x 100kOhm) is wired to D0
 #define HAS_BATTERY_DIVIDER 0
 #define PIN_BATTERY         D0  // GPIO 1 (ADC1_CH0)
@@ -116,6 +119,7 @@ enum AppState : uint8_t {
   STATE_UTILITIES,
   STATE_STOPWATCH,
   STATE_TIMER,
+  STATE_ALARM,
   STATE_HIGH_SCORES,
   STATE_SETTINGS,
   STATE_CONTROLS_TEST,
@@ -320,6 +324,12 @@ struct ConsoleSettings {
   bool use24h;           // 12h/24h clock format
   int16_t tzOffsetMin;   // Local timezone offset from UTC in minutes
   uint8_t extraGamesMask;// Bitmask for bonus games 20..23
+  bool alarmEnabled;     // Daily Tools alarm ON/OFF
+  uint8_t alarmHour;     // 0..23
+  uint8_t alarmMin;      // 0..59
+  bool soundGames;       // In-game SFX ON/OFF
+  bool soundNotif;       // Incoming notification tone ON/OFF
+  bool soundGeneral;     // Shutter, Timer, Reminder, Alarm & General tones ON/OFF
 };
 
 constexpr uint8_t MAX_REMINDERS = 10;
@@ -374,6 +384,7 @@ volatile bool pendingImgCommit = false;
 volatile bool pendingRemSave = false;
 volatile bool pendingNotifSave = false;
 volatile bool pendingGamesSave = false;
+volatile bool pendingCmdRx = false;
 
 // Staging buffer for chunked 128x64 bitmap upload
 uint8_t imgRxBuf[1024];
@@ -382,6 +393,95 @@ uint16_t imgRxExpectedCrc = 0;
 uint16_t imgRxWritten = 0;
 char remRxBuf[1024];
 char notifRxBuf[1024];
+char cmdRxBuf[32];
+char prevTopNotifKey[128] = "";
+
+// ----------------------------------------------------------------------------
+// Non-blocking D0 Buzzer Engine & Scheduled Alert Overlay State
+// ----------------------------------------------------------------------------
+namespace Buzzer {
+  enum SoundCategory : uint8_t { SND_ALWAYS = 0, SND_GAMES = 1, SND_NOTIF = 2, SND_GENERAL = 3 };
+  struct Step { uint16_t freq; uint16_t durMs; };
+  Step steps[8];
+  uint8_t count = 0;
+  uint8_t idx = 0;
+  uint8_t activePrio = 0;
+  uint32_t stepEndMs = 0;
+  bool active = false;
+
+  void begin() {
+    ledcAttach(PIN_BUZZER, 2000, 10);
+    ledcWriteTone(PIN_BUZZER, 0);
+  }
+
+  void stop() {
+    active = false;
+    count = 0;
+    idx = 0;
+    activePrio = 0;
+    ledcWriteTone(PIN_BUZZER, 0);
+  }
+
+  bool isBusy() { return active; }
+
+  void playSeq(const Step* seq, uint8_t n, uint8_t prio, uint8_t sndCat) {
+    if (sndCat == SND_GAMES && !settings.soundGames) return;
+    if (sndCat == SND_NOTIF && !settings.soundNotif) return;
+    if (sndCat == SND_GENERAL && !settings.soundGeneral) return;
+    if (active && prio < activePrio) return;
+    if (n == 0 || n > 8) return;
+    memcpy(steps, seq, n * sizeof(Step));
+    count = n;
+    idx = 0;
+    activePrio = prio;
+    active = true;
+    stepEndMs = millis() + steps[0].durMs;
+    ledcWriteTone(PIN_BUZZER, steps[0].freq);
+  }
+
+  void update() {
+    if (!active) return;
+    uint32_t now = millis();
+    if ((int32_t)(now - stepEndMs) >= 0) {
+      idx++;
+      if (idx >= count) {
+        stop();
+      } else {
+        stepEndMs = now + steps[idx].durMs;
+        ledcWriteTone(PIN_BUZZER, steps[idx].freq);
+      }
+    }
+  }
+
+  void playSfx(uint16_t freq, uint16_t durMs) {
+    const Step s[1] = { { freq, durMs } };
+    playSeq(s, 1, 1, SND_GAMES);
+  }
+  void playGeneralSfx(uint16_t freq, uint16_t durMs) {
+    const Step s[1] = { { freq, durMs } };
+    playSeq(s, 1, 2, SND_GENERAL);
+  }
+  void playJump()     { const Step s[1] = { { 560, 32 } }; playSeq(s, 1, 1, SND_GAMES); }
+  void playShoot()    { const Step s[2] = { { 1150, 22 }, { 720, 22 } }; playSeq(s, 2, 1, SND_GAMES); }
+  void playScore()    { const Step s[2] = { { 880, 36 }, { 1319, 52 } }; playSeq(s, 2, 2, SND_GAMES); }
+  void playHit()      { const Step s[2] = { { 250, 48 }, { 155, 65 } }; playSeq(s, 2, 2, SND_GAMES); }
+  void playWin()      { const Step s[4] = { { 523, 55 }, { 659, 55 }, { 784, 55 }, { 1047, 95 } }; playSeq(s, 4, 2, SND_GAMES); }
+  void playGameOver() { const Step s[4] = { { 440, 85 }, { 370, 85 }, { 311, 85 }, { 220, 180 } }; playSeq(s, 4, 3, SND_GAMES); }
+  void playShutter()  { const Step s[2] = { { 1850, 35 }, { 2450, 45 } }; playSeq(s, 2, 2, SND_GENERAL); }
+  void playNotify()   { const Step s[2] = { { 1175, 50 }, { 1568, 85 } }; playSeq(s, 2, 3, SND_NOTIF); }
+  void playTimerEnd() { const Step s[4] = { { 1319, 95 }, { 1568, 95 }, { 2093, 180 }, { 0, 140 } }; playSeq(s, 4, 4, SND_GENERAL); }
+  void playReminder() { const Step s[5] = { { 880, 80 }, { 1109, 80 }, { 1319, 80 }, { 1760, 160 }, { 0, 140 } }; playSeq(s, 5, 4, SND_GENERAL); }
+  void playAlarm()    { const Step s[4] = { { 2200, 110 }, { 0, 50 }, { 2600, 130 }, { 0, 110 } }; playSeq(s, 4, 5, SND_GENERAL); }
+  // Find My Key alert must NEVER be muted by any sound setting
+  void playFindKey()  { const Step s[4] = { { 2850, 110 }, { 0, 40 }, { 3400, 110 }, { 0, 60 } }; playSeq(s, 4, 6, SND_ALWAYS); }
+}
+
+enum ActiveAlertType : uint8_t { ALERT_NONE = 0, ALERT_FIND_KEY, ALERT_REMINDER, ALERT_ALARM };
+ActiveAlertType activeAlert = ALERT_NONE;
+uint32_t activeAlertUntilMs = 0;
+char activeAlertTitle[24] = "";
+char activeAlertBody[84] = "";
+uint32_t lastCheckedMinId = 0xFFFFFFFFUL;
 
 // ----------------------------------------------------------------------------
 // Settings, Power & Display Helpers
@@ -407,7 +507,27 @@ void saveSettings() {
   prefs.putBool("u24h", settings.use24h);
   prefs.putShort("tzMin", settings.tzOffsetMin);
   prefs.putUChar("xGames", settings.extraGamesMask);
+  prefs.putBool("almOn", settings.alarmEnabled);
+  prefs.putUChar("almH", settings.alarmHour);
+  prefs.putUChar("almM", settings.alarmMin);
+  prefs.putBool("sndGame", settings.soundGames);
+  prefs.putBool("sndNotif", settings.soundNotif);
+  prefs.putBool("sndGen", settings.soundGeneral);
   prefs.end();
+}
+
+bool parseHHMM(const char* s, uint8_t& outH, uint8_t& outM) {
+  if (!s) return false;
+  while (*s == ' ') s++;
+  if (strlen(s) < 4) return false;
+  const char* colon = strchr(s, ':');
+  if (!colon || colon == s) return false;
+  int hh = atoi(s);
+  int mm = atoi(colon + 1);
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return false;
+  outH = (uint8_t)hh;
+  outM = (uint8_t)mm;
+  return true;
 }
 
 void parseRemindersBlob(const char* blob) {
@@ -521,6 +641,15 @@ void loadPersistentData() {
   settings.use24h     = prefs.getBool("u24h", false);
   settings.tzOffsetMin = prefs.getShort("tzMin", 330);
   settings.extraGamesMask = prefs.getUChar("xGames", 0);
+  settings.alarmEnabled = prefs.getBool("almOn", false);
+  settings.alarmHour = prefs.getUChar("almH", 7);
+  if (settings.alarmHour > 23) settings.alarmHour = 7;
+  settings.alarmMin = prefs.getUChar("almM", 0);
+  if (settings.alarmMin > 59) settings.alarmMin = 0;
+  bool legacySnd = prefs.getBool("sndOn", true);
+  settings.soundGames   = prefs.getBool("sndGame", legacySnd);
+  settings.soundNotif   = prefs.getBool("sndNotif", legacySnd);
+  settings.soundGeneral = prefs.getBool("sndGen", legacySnd);
 
   hasCustomFace = prefs.getBool("hasCF", false);
   if (hasCustomFace) {
@@ -588,6 +717,14 @@ namespace TinyKeyBLE {
 
   bool initialized = false;
   bool advertisingActive = false;
+  bool finderRssiStream = false;
+  uint32_t lastRssiReqMs = 0;
+  volatile bool pendingRssiSend = false;
+  volatile int8_t stagedPeerRssi = 0;
+#if defined(CONFIG_BLUEDROID_ENABLED)
+  esp_bd_addr_t peerBda = { 0 };
+  bool hasPeerBda = false;
+#endif
   BLEServer* pServer = nullptr;
   BLEHIDDevice* pHid = nullptr;
   BLECharacteristic* pInputConsumer = nullptr;
@@ -600,16 +737,38 @@ namespace TinyKeyBLE {
   BLECharacteristic* pCharNotif = nullptr;
 
   class ServerCb : public BLEServerCallbacks {
+#if defined(CONFIG_BLUEDROID_ENABLED)
+    void onConnect(BLEServer* s, esp_ble_gatts_cb_param_t* param) override {
+      memcpy(peerBda, param->connect.remote_bda, sizeof(esp_bd_addr_t));
+      hasPeerBda = true;
+      bleConnected = true;
+    }
+#else
     void onConnect(BLEServer* s) override {
       bleConnected = true;
     }
+#endif
     void onDisconnect(BLEServer* s) override {
       bleConnected = false;
+      finderRssiStream = false;
+#if defined(CONFIG_BLUEDROID_ENABLED)
+      hasPeerBda = false;
+#endif
       if (settings.bleEnabled && advertisingActive) {
         s->startAdvertising();
       }
     }
   };
+
+#if defined(CONFIG_BLUEDROID_ENABLED)
+  void gapEventCb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param) {
+    if (event == ESP_GAP_BLE_READ_RSSI_COMPLETE_EVT &&
+        param->read_rssi_cmpl.status == ESP_BT_STATUS_SUCCESS) {
+      stagedPeerRssi = param->read_rssi_cmpl.rssi;
+      pendingRssiSend = true;
+    }
+  }
+#endif
 
   class TimeCb : public BLECharacteristicCallbacks {
     void onWrite(BLECharacteristic* c) override {
@@ -691,6 +850,15 @@ namespace TinyKeyBLE {
     }
   };
 
+  class CmdCb : public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic* c) override {
+      size_t len = min(c->getLength(), sizeof(cmdRxBuf) - 1);
+      memcpy(cmdRxBuf, c->getData(), len);
+      cmdRxBuf[len] = '\0';
+      pendingCmdRx = true;
+    }
+  };
+
   void syncCharacteristics() {
     if (!initialized) return;
     uint8_t fbuf[4] = { settings.faceStyle, settings.animStyle, (uint8_t)(settings.use24h ? 1 : 0), settings.extraGamesMask };
@@ -720,6 +888,9 @@ namespace TinyKeyBLE {
     if (initialized) return;
     BLEDevice::init("TinyKey");
     BLEDevice::setMTU(256);
+#if defined(CONFIG_BLUEDROID_ENABLED)
+    BLEDevice::setCustomGapHandler(gapEventCb);
+#endif
 
     BLESecurity* pSec = new BLESecurity();
     pSec->setAuthenticationMode(ESP_LE_AUTH_BOND);
@@ -760,10 +931,17 @@ namespace TinyKeyBLE {
     pCharGames = pSync->createCharacteristic(CH_GAMES, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
     pCharGames->setCallbacks(new GamesCb());
 
-    pCharCmd = pSync->createCharacteristic(CH_CMD, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+    pCharCmd = pSync->createCharacteristic(
+      CH_CMD,
+      BLECharacteristic::PROPERTY_READ |
+      BLECharacteristic::PROPERTY_WRITE |
+      BLECharacteristic::PROPERTY_WRITE_NR |
+      BLECharacteristic::PROPERTY_NOTIFY
+    );
 #if defined(CONFIG_BLUEDROID_ENABLED)
     pCharCmd->addDescriptor(new BLE2902());
 #endif
+    pCharCmd->setCallbacks(new CmdCb());
 
     pCharNotif = pSync->createCharacteristic(CH_NOTIF, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
     pCharNotif->setCallbacks(new NotifCb());
@@ -816,6 +994,68 @@ namespace TinyKeyBLE {
   }
 }
 
+bool getLocalTimeParts(struct tm& outTm);
+
+void triggerAlert(ActiveAlertType type, const char* title, const char* body, uint32_t durationMs) {
+  activeAlert = type;
+  activeAlertUntilMs = millis() + durationMs;
+  strncpy(activeAlertTitle, title, sizeof(activeAlertTitle) - 1);
+  activeAlertTitle[sizeof(activeAlertTitle) - 1] = '\0';
+  strncpy(activeAlertBody, body ? body : "", sizeof(activeAlertBody) - 1);
+  activeAlertBody[sizeof(activeAlertBody) - 1] = '\0';
+  isDimmed = false;
+  applyDisplaySettings();
+  if (type == ALERT_FIND_KEY) Buzzer::playFindKey();
+  else if (type == ALERT_ALARM) Buzzer::playAlarm();
+  else if (type == ALERT_REMINDER) Buzzer::playReminder();
+}
+
+void dismissActiveAlert() {
+  if (activeAlert == ALERT_FIND_KEY) {
+    TinyKeyBLE::sendCommand("KEY_STOP");
+  }
+  activeAlert = ALERT_NONE;
+  Buzzer::stop();
+}
+
+void checkScheduledAlerts(bool forceWakeWindow) {
+  time_t nowSec = time(nullptr);
+  if (nowSec < 1700000000L) return;
+  time_t localSec = nowSec + (time_t)settings.tzOffsetMin * 60;
+  uint32_t minId = (uint32_t)(localSec / 60);
+  if (!forceWakeWindow && minId == lastCheckedMinId) return;
+  lastCheckedMinId = minId;
+
+  struct tm tinfo;
+  gmtime_r(&localSec, &tinfo);
+  int32_t curMinDay = (int32_t)tinfo.tm_hour * 60 + tinfo.tm_min;
+
+  auto matchesMinute = [&](uint8_t hh, uint8_t mm) -> bool {
+    int32_t tgt = (int32_t)hh * 60 + mm;
+    if (!forceWakeWindow) return curMinDay == tgt;
+    int32_t diff = abs(curMinDay - tgt);
+    return diff <= 1 || diff >= 1439;
+  };
+
+  if (settings.alarmEnabled && matchesMinute(settings.alarmHour, settings.alarmMin)) {
+    char msg[32];
+    snprintf(msg, sizeof(msg), "Time %02u:%02u", settings.alarmHour, settings.alarmMin);
+    triggerAlert(ALERT_ALARM, "ALARM!", msg, 30000UL);
+    return;
+  }
+
+  for (uint8_t i = 0; i < reminderCount; i++) {
+    if (!reminders[i].used || reminders[i].done) continue;
+    uint8_t rh = 0, rm = 0;
+    if (parseHHMM(reminders[i].timeStr, rh, rm) && matchesMinute(rh, rm)) {
+      char hdr[24];
+      snprintf(hdr, sizeof(hdr), "REM %02u:%02u", rh, rm);
+      triggerAlert(ALERT_REMINDER, hdr, reminders[i].text, 25000UL);
+      return;
+    }
+  }
+}
+
 void processPendingBleUpdates() {
   if (pendingTimeSync) {
     pendingTimeSync = false;
@@ -850,10 +1090,64 @@ void processPendingBleUpdates() {
     pendingNotifSave = false;
     parseNotifsBlob(notifRxBuf);
     if (notifCursor >= notifCount) notifCursor = 0;
+    if (notifCount > 0) {
+      char curKey[128];
+      snprintf(curKey, sizeof(curKey), "%s|%s|%s", notifs[0].app, notifs[0].title, notifs[0].body);
+      if (strcmp(curKey, prevTopNotifKey) != 0) {
+        strncpy(prevTopNotifKey, curKey, sizeof(prevTopNotifKey) - 1);
+        prevTopNotifKey[sizeof(prevTopNotifKey) - 1] = '\0';
+        Buzzer::playNotify();
+      }
+    } else {
+      prevTopNotifKey[0] = '\0';
+    }
   }
   if (pendingGamesSave) {
     pendingGamesSave = false;
     saveSettings();
+  }
+  if (pendingCmdRx) {
+    pendingCmdRx = false;
+    if (strcmp(cmdRxBuf, "KEY_RING") == 0) {
+      triggerAlert(ALERT_FIND_KEY, "FIND TINYKEY!", "Press A/B to stop", 30000UL);
+    } else if (strcmp(cmdRxBuf, "KEY_STOP") == 0) {
+      if (activeAlert == ALERT_FIND_KEY) {
+        activeAlert = ALERT_NONE;
+        Buzzer::stop();
+      }
+    } else if (strcmp(cmdRxBuf, "RSSI_ON") == 0) {
+      TinyKeyBLE::finderRssiStream = true;
+      TinyKeyBLE::lastRssiReqMs = 0;
+    } else if (strcmp(cmdRxBuf, "RSSI_OFF") == 0) {
+      TinyKeyBLE::finderRssiStream = false;
+    }
+  }
+}
+
+void updateFinderTelemetry() {
+  if (!TinyKeyBLE::finderRssiStream || !bleConnected) return;
+  uint32_t now = millis();
+  if (now - TinyKeyBLE::lastRssiReqMs >= 220UL) {
+    TinyKeyBLE::lastRssiReqMs = now;
+#if defined(CONFIG_BLUEDROID_ENABLED)
+    if (TinyKeyBLE::hasPeerBda) {
+      esp_ble_gap_read_rssi(TinyKeyBLE::peerBda);
+    }
+#elif defined(CONFIG_NIMBLE_ENABLED)
+    if (TinyKeyBLE::pServer) {
+      int8_t r = 0;
+      if (ble_gap_conn_rssi(TinyKeyBLE::pServer->getConnId(), &r) == 0) {
+        TinyKeyBLE::stagedPeerRssi = r;
+        TinyKeyBLE::pendingRssiSend = true;
+      }
+    }
+#endif
+  }
+  if (TinyKeyBLE::pendingRssiSend) {
+    TinyKeyBLE::pendingRssiSend = false;
+    char rbuf[16];
+    snprintf(rbuf, sizeof(rbuf), "RSSI:%d", (int)TinyKeyBLE::stagedPeerRssi);
+    TinyKeyBLE::sendCommand(rbuf);
   }
 }
 
@@ -878,15 +1172,43 @@ void clearAllHighScores() {
   prefs.end();
 }
 
+uint64_t computeNextWakeSleepUs() {
+  struct tm tinfo;
+  if (!getLocalTimeParts(tinfo)) return 0;
+  int32_t nowSecDay = (int32_t)tinfo.tm_hour * 3600L + (int32_t)tinfo.tm_min * 60L + tinfo.tm_sec;
+  int32_t minDiff = 86401L;
+  auto checkTarget = [&](uint8_t hh, uint8_t mm) {
+    if (hh > 23 || mm > 59) return;
+    int32_t tgt = (int32_t)hh * 3600L + (int32_t)mm * 60L;
+    int32_t diff = tgt - nowSecDay;
+    if (diff <= 3) diff += 86400L;
+    if (diff < minDiff) minDiff = diff;
+  };
+  if (settings.alarmEnabled) checkTarget(settings.alarmHour, settings.alarmMin);
+  for (uint8_t i = 0; i < reminderCount; i++) {
+    if (!reminders[i].used || reminders[i].done) continue;
+    uint8_t rh = 0, rm = 0;
+    if (parseHHMM(reminders[i].timeStr, rh, rm)) checkTarget(rh, rm);
+  }
+  if (minDiff <= 86400L) return (uint64_t)minDiff * 1000000ULL;
+  return 0;
+}
+
 void enterDeepSleep() {
+  Buzzer::stop();
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, LOW);
+
+  uint64_t timerWakeUs = computeNextWakeSleepUs();
+
   display.clearDisplay();
-  display.drawRoundRect(16, 16, 96, 32, 4, SSD1306_WHITE);
+  display.drawRoundRect(14, 14, 100, 36, 4, SSD1306_WHITE);
   display.setTextColor(SSD1306_WHITE);
   display.setTextSize(1);
-  display.setCursor(34, 23);
+  display.setCursor(34, 21);
   display.print(F("SLEEPING..."));
-  display.setCursor(26, 35);
-  display.print(F("Press A to wake"));
+  display.setCursor(22, 34);
+  display.print(timerWakeUs > 0 ? F("A / Timer wakes") : F("Press A to wake"));
   display.display();
   delay(650);
 
@@ -901,12 +1223,15 @@ void enterDeepSleep() {
   rtc_gpio_pullup_dis(wakePin);
   rtc_gpio_pulldown_dis(wakePin);
   esp_sleep_enable_ext0_wakeup(wakePin, 0);
+  if (timerWakeUs > 0) {
+    esp_sleep_enable_timer_wakeup(timerWakeUs);
+  }
   esp_deep_sleep_start();
 }
 
 void updatePowerManagement() {
   uint32_t idle = input.idleMs();
-  bool shouldDim = (idle > 30000UL);
+  bool shouldDim = (idle > 30000UL) && (activeAlert == ALERT_NONE);
   if (shouldDim != isDimmed) {
     isDimmed = shouldDim;
     applyDisplaySettings();
@@ -914,7 +1239,7 @@ void updatePowerManagement() {
 
   static const uint32_t sleepDurationsMs[4] = { 0, 60000UL, 180000UL, 300000UL };
   uint32_t limit = sleepDurationsMs[settings.sleepMins % 4];
-  if (limit > 0 && idle >= limit) enterDeepSleep();
+  if (limit > 0 && idle >= limit && activeAlert == ALERT_NONE) enterDeepSleep();
 
 #if HAS_BATTERY_DIVIDER
   uint32_t now = millis();
@@ -930,15 +1255,30 @@ void updatePowerManagement() {
 // ----------------------------------------------------------------------------
 // Shared GUI Drawing Helpers
 // ----------------------------------------------------------------------------
+void drawTopStatusIcons() {
+  int16_t rx = SCREEN_WIDTH;
+  if (settings.bleEnabled) {
+    rx = bleConnected ? 108 : 114;
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(rx, 1);
+    display.print(bleConnected ? F("BT*") : F("BT"));
+  }
+  if (notifCount > 0) {
+    int16_t ix = rx - 12;
+    if (ix < 0) ix = 0;
+    display.drawRect(ix, 1, 9, 7, SSD1306_WHITE);
+    display.drawLine(ix, 1, ix + 4, 4, SSD1306_WHITE);
+    display.drawLine(ix + 8, 1, ix + 4, 4, SSD1306_WHITE);
+  }
+}
+
 void drawStatusBar(const char* title) {
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
   display.setCursor(2, 1);
   display.print(title);
-  if (settings.bleEnabled) {
-    display.setCursor(bleConnected ? 108 : 114, 1);
-    display.print(bleConnected ? F("BT*") : F("BT"));
-  }
+  drawTopStatusIcons();
   display.drawFastHLine(0, 11, SCREEN_WIDTH, SSD1306_WHITE);
 }
 
@@ -994,6 +1334,7 @@ void drawCenteredText(const char* text, int16_t y, uint8_t size, uint16_t color)
 void finishGame(uint8_t gameId, uint16_t score) {
   lastGameScore = score;
   saveHighScore(gameId, score);
+  Buzzer::playGameOver();
   appState = STATE_GAME_OVER;
 }
 
@@ -1056,7 +1397,7 @@ namespace GameSnake {
       bool ate = (nx == foodX && ny == foodY);
       uint16_t chk = ate ? len : (len - 1);
       for (uint16_t i = 0; i < chk; i++) if (sx[i] == nx && sy[i] == ny) { finishGame(GAME_SNAKE, score); return; }
-      if (ate && len < MAX_LEN) { len++; score += 10; }
+      if (ate && len < MAX_LEN) { len++; score += 10; Buzzer::playScore(); }
       for (int i = len - 1; i > 0; i--) { sx[i] = sx[i - 1]; sy[i] = sy[i - 1]; }
       sx[0] = nx; sy[0] = ny;
       if (ate) spawnFood();
@@ -1135,6 +1476,8 @@ namespace GameTetris {
     }
     static const uint16_t pts[5] = { 0, 10, 25, 50, 100 };
     score += pts[min((int)cleared, 4)];
+    if (cleared > 0) Buzzer::playScore();
+    else Buzzer::playSfx(320, 18);
     linesCleared += cleared;
     spawnPiece();
   }
@@ -1228,20 +1571,20 @@ namespace GamePong {
     if (bvx < 0 && bx <= 7 && bx >= 3 && by >= py - 2 && by <= py + PAD_H + 2) {
       bvx = min(3.6f, fabs(bvx) * 1.03f);
       bvy = (((by - py) / PAD_H) * 2.0f - 1.0f) * 2.1f;
-      bx = 7; score += 2;
+      bx = 7; score += 2; Buzzer::playSfx(920, 22);
     }
     if (bvx > 0 && bx >= 120 && bx <= 125 && by >= ay - 2 && by <= ay + PAD_H + 2) {
       bvx = -fabs(bvx);
       bvy = (((by - ay) / PAD_H) * 2.0f - 1.0f) * 2.0f;
-      bx = 120;
+      bx = 120; Buzzer::playSfx(660, 18);
     }
 
     if (bx < 0) {
-      lives--;
+      lives--; Buzzer::playHit();
       if (lives == 0) { finishGame(GAME_PONG, score); return; }
       serve(1);
     } else if (bx > SCREEN_WIDTH) {
-      score += 20; serve(-1);
+      score += 20; Buzzer::playScore(); serve(-1);
     }
 
     display.clearDisplay();
@@ -1278,7 +1621,7 @@ namespace GameFlappy {
 
   void updateAndDraw() {
     if (input.justPressed(BTN_B)) { pauseCursor = 0; appState = STATE_PAUSED; return; }
-    if (input.justPressed(BTN_A) || input.justPressed(BTN_UP)) bvy = -2.65f;
+    if (input.justPressed(BTN_A) || input.justPressed(BTN_UP)) { bvy = -2.65f; Buzzer::playJump(); }
     bvy = min(3.2f, bvy + 0.25f);
     by += bvy;
     if (by < 13 || by > 60) { finishGame(GAME_FLAPPY, score); return; }
@@ -1287,7 +1630,7 @@ namespace GameFlappy {
     float spd = 1.45f + min((int)score, 40) * 0.02f;
     for (uint8_t i = 0; i < 3; i++) {
       pipes[i].x -= spd;
-      if (!pipes[i].scored && pipes[i].x + 9 < 24) { pipes[i].scored = true; score++; }
+      if (!pipes[i].scored && pipes[i].x + 9 < 24) { pipes[i].scored = true; score++; Buzzer::playScore(); }
       if (pipes[i].x < -12) {
         float maxX = 0;
         for (uint8_t j = 0; j < 3; j++) if (pipes[j].x > maxX) maxX = pipes[j].x;
@@ -1347,7 +1690,7 @@ namespace GameInvaders {
     uint32_t now = millis();
     if (input.isHeld(BTN_A) && (now - lastFireMs >= 260)) {
       for (uint8_t i = 0; i < 2; i++) if (!pShots[i].active) {
-        pShots[i].active = true; pShots[i].x = playerX; pShots[i].y = 57; lastFireMs = now; break;
+        pShots[i].active = true; pShots[i].x = playerX; pShots[i].y = 57; lastFireMs = now; Buzzer::playShoot(); break;
       }
     }
 
@@ -1358,7 +1701,7 @@ namespace GameInvaders {
       int16_t ax = (int16_t)invX + c * 11, ay = (int16_t)invY + r * 7;
       minX = min(minX, ax); maxX = max(maxX, (int16_t)(ax + 7)); maxY = max(maxY, (int16_t)(ay + 5));
     }
-    if (cnt == 0) { wave++; score += 50; resetWave(); return; }
+    if (cnt == 0) { wave++; score += 50; Buzzer::playWin(); resetWave(); return; }
 
     uint16_t marchMs = max(70, (int)(cnt * 18) - (int)(wave - 1) * 35);
     if (now - lastStepMs >= marchMs) {
@@ -1386,7 +1729,7 @@ namespace GameInvaders {
         if (!alive[r][c]) continue;
         int16_t ax = (int16_t)invX + c * 11, ay = (int16_t)invY + r * 7;
         if (pShots[i].x >= ax && pShots[i].x <= ax + 7 && pShots[i].y >= ay && pShots[i].y <= ay + 5) {
-          alive[r][c] = false; pShots[i].active = false; score += (ROWS - r) * 5; hit = true;
+          alive[r][c] = false; pShots[i].active = false; score += (ROWS - r) * 5; hit = true; Buzzer::playScore();
         }
       }
     }
@@ -1396,7 +1739,7 @@ namespace GameInvaders {
       eShots[i].y += 1.9f;
       if (eShots[i].y > SCREEN_HEIGHT) { eShots[i].active = false; continue; }
       if (fabs(eShots[i].x - playerX) <= 5 && eShots[i].y >= 57 && eShots[i].y <= 62) {
-        eShots[i].active = false; lives--;
+        eShots[i].active = false; lives--; Buzzer::playHit();
         if (lives == 0) { finishGame(GAME_INVADERS, score); return; }
       }
     }
@@ -1461,7 +1804,7 @@ namespace GameShooter {
     uint32_t now = millis();
     if (input.isHeld(BTN_A) && now - lastShotMs >= 165) {
       for (uint8_t i = 0; i < 8; i++) if (!bullets[i].active) {
-        bullets[i].active = true; bullets[i].x = px + 6; bullets[i].y = py; lastShotMs = now; break;
+        bullets[i].active = true; bullets[i].x = px + 6; bullets[i].y = py; lastShotMs = now; Buzzer::playShoot(); break;
       }
     }
     uint16_t rate = (score < 400) ? (850 - score) : 420;
@@ -1489,11 +1832,11 @@ namespace GameShooter {
       if (enemies[i].x < -6) { enemies[i].active = false; continue; }
       for (uint8_t b = 0; b < 8; b++) if (bullets[b].active && fabs(bullets[b].x - enemies[i].x) < 6 && fabs(bullets[b].y - enemies[i].y) < 5) {
         bullets[b].active = false; enemies[i].hp--; spawnSparks(enemies[i].x, enemies[i].y, 4);
-        if (enemies[i].hp == 0) { score += enemies[i].kind ? 20 : 10; spawnSparks(enemies[i].x, enemies[i].y, 6); enemies[i].active = false; }
+        if (enemies[i].hp == 0) { score += enemies[i].kind ? 20 : 10; spawnSparks(enemies[i].x, enemies[i].y, 6); enemies[i].active = false; Buzzer::playScore(); }
         break;
       }
       if (enemies[i].active && invuln == 0 && fabs(px - enemies[i].x) < 7 && fabs(py - enemies[i].y) < 6) {
-        enemies[i].active = false; spawnSparks(px, py, 8); lives--; invuln = 40;
+        enemies[i].active = false; spawnSparks(px, py, 8); lives--; Buzzer::playHit(); invuln = 40;
         if (lives == 0) { finishGame(GAME_SHOOTER, score); return; }
       }
     }
@@ -1543,7 +1886,7 @@ namespace GameRunner {
     tick++; if (tick % 4 == 0) score++;
     speed = 2.6f + min((int)score, 450) / 140.0f;
     ducking = input.isHeld(BTN_DOWN);
-    if ((input.justPressed(BTN_A) || input.justPressed(BTN_UP)) && onGround) { vy = -5.6f; onGround = false; }
+    if ((input.justPressed(BTN_A) || input.justPressed(BTN_UP)) && onGround) { vy = -5.6f; onGround = false; Buzzer::playJump(); }
     if (!onGround) {
       if (ducking && vy < 3.0f) vy += 0.9f;
       vy += 0.52f; py += vy;
@@ -1641,11 +1984,11 @@ namespace GameBreakout {
         if (!bricks[r][c]) continue; any = true; if (hitB) continue;
         int16_t rx = 4 + c * (BW + 1), ry = 14 + r * (BH + 1);
         if (bx >= rx - 1 && bx <= rx + BW + 1 && by >= ry - 1 && by <= ry + BH + 1) {
-          bricks[r][c] = false; score += (ROWS - r) * 5; bvy = -bvy; hitB = true;
+          bricks[r][c] = false; score += (ROWS - r) * 5; bvy = -bvy; hitB = true; Buzzer::playScore();
         }
       }
-      if (!any) { level++; score += 50; resetBricks(); resetBall(); }
-      if (by > 66) { lives--; if (lives == 0) { finishGame(GAME_BREAKOUT, score); return; } resetBall(); }
+      if (!any) { level++; score += 50; Buzzer::playWin(); resetBricks(); resetBall(); }
+      if (by > 66) { lives--; Buzzer::playHit(); if (lives == 0) { finishGame(GAME_BREAKOUT, score); return; } resetBall(); }
     }
 
     display.clearDisplay();
@@ -1700,7 +2043,7 @@ namespace GameRacer {
       if (cars[i].y > 68) { cars[i].active = false; continue; }
       int16_t cx = 33 + cars[i].lane * 18, cy = (int16_t)cars[i].y;
       if (invuln == 0 && fabs(px - cx) < 9 && fabs(49 - cy) < 12) {
-        cars[i].active = false; lives--; invuln = 40;
+        cars[i].active = false; lives--; Buzzer::playHit(); invuln = 40;
         if (lives == 0) { finishGame(GAME_RACER, score); return; }
       }
     }
@@ -1768,8 +2111,8 @@ namespace GameDodger {
       if (drops[i].y > 66) { drops[i].active = false; if (!drops[i].star) score++; continue; }
       if (fabs(drops[i].x - px) < 7 && fabs(drops[i].y - 59) < 6) {
         drops[i].active = false;
-        if (drops[i].star) score += 15;
-        else if (invuln == 0) { lives--; invuln = 35; if (lives == 0) { finishGame(GAME_DODGER, score); return; } }
+        if (drops[i].star) { score += 15; Buzzer::playScore(); }
+        else if (invuln == 0) { lives--; Buzzer::playHit(); invuln = 35; if (lives == 0) { finishGame(GAME_DODGER, score); return; } }
       }
     }
 
@@ -1816,7 +2159,7 @@ namespace Game2048 {
   bool slideLine(uint16_t line[4]) {
     uint16_t tmp[4] = { 0, 0, 0, 0 }, out[4] = { 0, 0, 0, 0 }; uint8_t idx = 0; bool ch = false;
     for (uint8_t i = 0; i < 4; i++) if (line[i]) tmp[idx++] = line[i];
-    for (uint8_t i = 0; i < 3; i++) if (tmp[i] && tmp[i] == tmp[i + 1]) { tmp[i] *= 2; score += tmp[i]; tmp[i + 1] = 0; i++; }
+    for (uint8_t i = 0; i < 3; i++) if (tmp[i] && tmp[i] == tmp[i + 1]) { tmp[i] *= 2; score += tmp[i]; Buzzer::playScore(); tmp[i + 1] = 0; i++; }
     idx = 0;
     for (uint8_t i = 0; i < 4; i++) if (tmp[i]) out[idx++] = tmp[i];
     for (uint8_t i = 0; i < 4; i++) { if (line[i] != out[i]) ch = true; line[i] = out[i]; }
@@ -1870,13 +2213,14 @@ namespace Game2048 {
 // ----------------------------------------------------------------------------
 namespace GameMemory {
   uint8_t seq[64], seqLen, userIdx, showStep;
-  bool showing; int8_t flashDir; uint32_t stepMs, flashUntil; uint16_t score;
+  bool showing; int8_t flashDir, lastToneStep; uint32_t stepMs, flashUntil; uint16_t score;
+  static const uint16_t PAD_FREQ[4] = { 523, 659, 784, 1047 };
 
   void startRound() {
     if (seqLen < 64) seq[seqLen++] = random(0, 4);
-    showing = true; showStep = 0; stepMs = millis();
+    showing = true; showStep = 0; lastToneStep = -1; stepMs = millis();
   }
-  void init() { seqLen = 0; userIdx = 0; score = 0; flashDir = -1; flashUntil = 0; startRound(); }
+  void init() { seqLen = 0; userIdx = 0; score = 0; flashDir = -1; lastToneStep = -1; flashUntil = 0; startRound(); }
 
   void drawPad(int16_t x, int16_t y, const char* lbl, bool lit) {
     if (lit) { display.fillRoundRect(x, y, 22, 13, 2, SSD1306_WHITE); display.setTextColor(SSD1306_BLACK); }
@@ -1889,7 +2233,13 @@ namespace GameMemory {
     uint32_t now = millis(); int8_t lit = -1;
     if (showing) {
       uint32_t dt = now - stepMs;
-      if (dt < 380) lit = seq[showStep];
+      if (dt < 380) {
+        lit = seq[showStep];
+        if (lastToneStep != (int8_t)showStep) {
+          lastToneStep = (int8_t)showStep;
+          Buzzer::playSfx(PAD_FREQ[lit % 4], 160);
+        }
+      }
       else if (dt >= 520) { showStep++; stepMs = now; if (showStep >= seqLen) { showing = false; userIdx = 0; } }
     } else {
       if (now < flashUntil) lit = flashDir;
@@ -1898,7 +2248,8 @@ namespace GameMemory {
       else if (input.justPressed(BTN_LEFT)) p = 2; else if (input.justPressed(BTN_RIGHT)) p = 3;
       if (p >= 0) {
         flashDir = p; flashUntil = now + 180; lit = p;
-        if (p == seq[userIdx]) { userIdx++; if (userIdx >= seqLen) { score = seqLen * 10; startRound(); } }
+        Buzzer::playSfx(PAD_FREQ[p], 90);
+        if (p == seq[userIdx]) { userIdx++; if (userIdx >= seqLen) { score = seqLen * 10; Buzzer::playWin(); startRound(); } }
         else { finishGame(GAME_MEMORY, score); return; }
       }
     }
@@ -1947,7 +2298,7 @@ namespace GameFrogger {
   }
 
   void loseLife() {
-    lives--;
+    lives--; Buzzer::playHit();
     if (lives == 0) finishGame(GAME_FROGGER, score);
     else resetFrog();
   }
@@ -1963,15 +2314,15 @@ namespace GameFrogger {
       if (fRow == 1) {
         for (uint8_t b = 0; b < 4; b++) {
           if (!bays[b] && fx + 5 >= bayX[b] && fx <= bayX[b] + 14) {
-            bays[b] = true; score += 50;
+            bays[b] = true; score += 50; Buzzer::playScore();
             bool all = true;
             for (uint8_t k = 0; k < 4; k++) if (!bays[k]) all = false;
-            if (all) { level++; score += 100; resetStage(); return; }
+            if (all) { level++; score += 100; Buzzer::playWin(); resetStage(); return; }
             resetFrog(); return;
           }
         }
       } else {
-        fRow--; score += 5;
+        fRow--; score += 5; Buzzer::playJump();
       }
     }
 
@@ -2066,7 +2417,7 @@ namespace GameAsteroids {
     if (input.isHeld(BTN_A) && now - lastShot >= 180) {
       for (uint8_t i = 0; i < 5; i++) if (bolts[i].ttl == 0) {
         bolts[i] = { sx + cosf(ang) * 5, sy + sinf(ang) * 5, cosf(ang) * 3.8f, sinf(ang) * 3.8f, 32 };
-        lastShot = now; break;
+        lastShot = now; Buzzer::playShoot(); break;
       }
     }
 
@@ -2087,7 +2438,7 @@ namespace GameAsteroids {
         if (bolts[b].ttl == 0) continue;
         float dx = bolts[b].x - rocks[i].x, dy = bolts[b].y - rocks[i].y;
         if (dx * dx + dy * dy <= (rocks[i].r + 2) * (rocks[i].r + 2)) {
-          bolts[b].ttl = 0; score += (rocks[i].r > 4) ? 10 : 20;
+          bolts[b].ttl = 0; score += (rocks[i].r > 4) ? 10 : 20; Buzzer::playScore();
           if (rocks[i].r > 4) {
             uint8_t spawned = 0;
             for (uint8_t k = 0; k < 12 && spawned < 2; k++) if (!rocks[k].active) {
@@ -2106,12 +2457,12 @@ namespace GameAsteroids {
       if (rocks[i].active && invuln == 0) {
         float dx = sx - rocks[i].x, dy = sy - rocks[i].y;
         if (dx * dx + dy * dy <= (rocks[i].r + 3) * (rocks[i].r + 3)) {
-          lives--; invuln = 45; sx = 64; sy = 38; svx = 0; svy = 0;
+          lives--; Buzzer::playHit(); invuln = 45; sx = 64; sy = 38; svx = 0; svy = 0;
           if (lives == 0) { finishGame(GAME_ASTEROIDS, score); return; }
         }
       }
     }
-    if (activeCnt == 0) { wave++; score += 50; spawnWave(); }
+    if (activeCnt == 0) { wave++; score += 50; Buzzer::playWin(); spawnWave(); }
 
     display.clearDisplay();
     display.setTextSize(1); display.setTextColor(SSD1306_WHITE);
@@ -2213,7 +2564,7 @@ namespace GameMole {
       holeUntilMs = now + dur;
     } else if (activeHole >= 0) {
       if (now >= holeUntilMs) {
-        if (!isBomb) { lives--; if (lives == 0) { finishGame(GAME_MOLE, score); return; } }
+        if (!isBomb) { lives--; Buzzer::playHit(); if (lives == 0) { finishGame(GAME_MOLE, score); return; } }
         scheduleNext(now);
       } else {
         int8_t hit = -1;
@@ -2223,11 +2574,11 @@ namespace GameMole {
         else if (input.justPressed(BTN_RIGHT)) hit = 3;
         if (hit >= 0) {
           if (hit == activeHole) {
-            if (isBomb) { lives--; if (lives == 0) { finishGame(GAME_MOLE, score); return; } }
-            else score += 10;
+            if (isBomb) { lives--; Buzzer::playHit(); if (lives == 0) { finishGame(GAME_MOLE, score); return; } }
+            else { score += 10; Buzzer::playScore(); }
             scheduleNext(now);
           } else {
-            lives--;
+            lives--; Buzzer::playHit();
             if (lives == 0) { finishGame(GAME_MOLE, score); return; }
           }
         }
@@ -2303,7 +2654,7 @@ namespace GameMines {
 
     int8_t qr[40], qc[40], head = 0, tail = 0;
     qr[tail] = sr; qc[tail] = sc; tail++;
-    state[sr][sc] = 1; score += 5;
+    state[sr][sc] = 1; score += 5; Buzzer::playSfx(1050, 22);
 
     while (head < tail) {
       int8_t r = qr[head], c = qc[head]; head++;
@@ -2320,7 +2671,7 @@ namespace GameMines {
     uint16_t hiddenSafe = 0;
     for (uint8_t r = 0; r < ROWS; r++) for (uint8_t c = 0; c < COLS; c++)
       if (!mine[r][c] && state[r][c] != 1) hiddenSafe++;
-    if (hiddenSafe == 0) { score += 50; newBoard(mineCount + 1); }
+    if (hiddenSafe == 0) { score += 50; Buzzer::playWin(); newBoard(mineCount + 1); }
   }
 
   void updateAndDraw() {
@@ -2402,7 +2753,7 @@ namespace GameCoinDash {
       else if (input.isHeld(BTN_LEFT)) nc--; else if (input.isHeld(BTN_RIGHT)) nc++;
       if ((nr != pr || nc != pc) && !isWall(nr, nc)) {
         pr = nr; pc = nc; lastMove = now;
-        if (coins[pr][pc]) { coins[pr][pc] = false; score += 5; }
+        if (coins[pr][pc]) { coins[pr][pc] = false; score += 5; Buzzer::playScore(); }
       }
     }
 
@@ -2423,13 +2774,13 @@ namespace GameCoinDash {
     }
 
     for (uint8_t g = 0; g < 2; g++) if (gR[g] == pr && gC[g] == pc) {
-      lives--; if (lives == 0) { finishGame(GAME_COINDASH, score); return; }
+      lives--; Buzzer::playHit(); if (lives == 0) { finishGame(GAME_COINDASH, score); return; }
       pr = 0; pc = 0; gR[0] = 2; gC[0] = 15; gR[1] = 5; gC[1] = 8;
     }
 
     bool any = false;
     for (uint8_t r = 0; r < ROWS; r++) for (uint8_t c = 0; c < COLS; c++) if (coins[r][c]) any = true;
-    if (!any) { level++; score += 100; resetBoard(); }
+    if (!any) { level++; score += 100; Buzzer::playWin(); resetBoard(); }
 
     display.clearDisplay();
     display.setTextSize(1); display.setTextColor(SSD1306_WHITE);
@@ -2483,15 +2834,15 @@ namespace GameTarget {
         float dx = cx - t[i].x, dy = cy - t[i].y;
         if (dx * dx + dy * dy <= (t[i].r + 2) * (t[i].r + 2)) {
           score += (dx * dx + dy * dy <= 9) ? 20 : 10;
-          t[i].active = false; hitAny = true; break;
+          t[i].active = false; hitAny = true; Buzzer::playScore(); break;
         }
       }
-      if (!hitAny) { lives--; if (lives == 0) { finishGame(GAME_TARGET, score); return; } }
+      if (!hitAny) { lives--; Buzzer::playHit(); if (lives == 0) { finishGame(GAME_TARGET, score); return; } }
     }
 
     for (uint8_t i = 0; i < 3; i++) if (t[i].active) {
       t[i].ttl--;
-      if (t[i].ttl == 0) { t[i].active = false; lives--; if (lives == 0) { finishGame(GAME_TARGET, score); return; } }
+      if (t[i].ttl == 0) { t[i].active = false; lives--; Buzzer::playHit(); if (lives == 0) { finishGame(GAME_TARGET, score); return; } }
     }
 
     display.clearDisplay();
@@ -2546,17 +2897,17 @@ namespace GameStack {
     if (input.justPressed(BTN_A) || input.justPressed(BTN_UP)) {
       int16_t x = (int16_t)curX;
       if (curRow == 0) {
-        rowX[0] = x; rowW[0] = curW; score += 10; curRow++; setupRow();
+        rowX[0] = x; rowW[0] = curW; score += 10; Buzzer::playScore(); curRow++; setupRow();
       } else {
         int16_t prevL = rowX[curRow - 1], prevR = prevL + rowW[curRow - 1];
         int16_t newL = max(x, prevL), newR = min((int16_t)(x + curW), prevR);
         int16_t newW = newR - newL;
         if (newW <= 0) { finishGame(GAME_STACK, score); return; }
-        score += (newW == curW) ? 25 : 10;
+        score += (newW == curW) ? 25 : 10; Buzzer::playScore();
         rowX[curRow] = newL; rowW[curRow] = newW; curW = newW;
         curRow++;
         if (curRow >= MAX_ROWS) {
-          level++; score += 100; curRow = 0;
+          level++; score += 100; Buzzer::playWin(); curRow = 0;
           curW = max((int16_t)10, curW);
           for (uint8_t i = 0; i < MAX_ROWS; i++) rowW[i] = 0;
         }
@@ -2626,17 +2977,18 @@ namespace GameTicTacToe {
       if (input.justPressed(BTN_A) && board[cur] == 0) {
         board[cur] = 1;
         uint8_t w = checkWin();
-        if (w == 1) { score += 50; roundState = 1; }
+        if (w == 1) { score += 50; Buzzer::playWin(); roundState = 1; }
         else {
           bool full = true;
           for (uint8_t i = 0; i < 9; i++) if (board[i] == 0) full = false;
-          if (full) { score += 10; roundState = 2; }
+          if (full) { score += 10; Buzzer::playSfx(740, 35); roundState = 2; }
           else {
             aiMove();
             if (checkWin() == 2) { finishGame(GAME_TICTACTOE, score); return; }
             full = true;
             for (uint8_t i = 0; i < 9; i++) if (board[i] == 0) full = false;
-            if (full) { score += 10; roundState = 2; }
+            if (full) { score += 10; Buzzer::playSfx(740, 35); roundState = 2; }
+            else Buzzer::playSfx(820, 22);
           }
         }
       }
@@ -2691,19 +3043,21 @@ namespace GameBlackjack {
         pSum += drawCard(pAces);
         while (pSum > 21 && pAces > 0) { pSum -= 10; pAces--; }
         if (pSum > 21) {
-          phase = 2;
+          phase = 2; Buzzer::playHit();
           if (chips <= 20) { finishGame(GAME_BLACKJACK, 0); return; }
           chips -= 20;
+        } else {
+          Buzzer::playSfx(880, 24);
         }
       } else if (input.justPressed(BTN_DOWN)) {
         while (dSum < 17) {
           dSum += drawCard(dAces);
           while (dSum > 21 && dAces > 0) { dSum -= 10; dAces--; }
         }
-        if (dSum > 21 || pSum > dSum) { phase = 1; chips += 20; }
-        else if (pSum == dSum) { phase = 3; }
+        if (dSum > 21 || pSum > dSum) { phase = 1; chips += 20; Buzzer::playWin(); }
+        else if (pSum == dSum) { phase = 3; Buzzer::playSfx(700, 35); }
         else {
-          phase = 2;
+          phase = 2; Buzzer::playHit();
           if (chips <= 20) { finishGame(GAME_BLACKJACK, 0); return; }
           chips -= 20;
         }
@@ -2741,12 +3095,12 @@ namespace GameReaction {
     if (input.justPressed(BTN_B)) { pauseCursor = 0; appState = STATE_PAUSED; return; }
     uint32_t now = millis();
     if (state == 0) {
-      if (input.justPressed(BTN_A)) { state = 2; reactMs = 999; }
-      else if (now >= targetMs) { state = 1; flashAtMs = now; }
+      if (input.justPressed(BTN_A)) { state = 2; reactMs = 999; Buzzer::playHit(); }
+      else if (now >= targetMs) { state = 1; flashAtMs = now; Buzzer::playSfx(1560, 45); }
     } else if (state == 1) {
       if (input.justPressed(BTN_A)) {
         reactMs = now - flashAtMs;
-        if (reactMs < 600) score += (uint16_t)(600 - reactMs) / 5;
+        if (reactMs < 600) { score += (uint16_t)(600 - reactMs) / 5; Buzzer::playScore(); }
         state = 2;
       }
     } else if (input.justPressed(BTN_A)) {
@@ -2802,12 +3156,13 @@ namespace GameHangman {
       bool found = false;
       for (uint8_t i = 0; i < 5; i++) if (word[i] == ch) found = true;
       if (!found) {
-        wrong++;
+        wrong++; Buzzer::playHit();
         if (wrong >= 6) { finishGame(GAME_HANGMAN, score); return; }
       } else {
         bool solved = true;
         for (uint8_t i = 0; i < 5; i++) if (!guessed[word[i] - 'A']) solved = false;
-        if (solved) { score += 50; nextWord(); }
+        if (solved) { score += 50; Buzzer::playWin(); nextWord(); }
+        else Buzzer::playSfx(1050, 26);
       }
     }
 
@@ -3023,10 +3378,7 @@ void handleHome() {
   display.setTextColor(SSD1306_WHITE);
   display.setCursor(2, 1);
   display.print(dateBuf);
-  if (settings.bleEnabled) {
-    display.setCursor(bleConnected ? 108 : 114, 1);
-    display.print(bleConnected ? F("BT*") : F("BT"));
-  }
+  drawTopStatusIcons();
 
   if (settings.faceStyle == FACE_DIGITAL) {
     drawCenteredText(hm, 22, 3, SSD1306_WHITE);
@@ -3433,6 +3785,7 @@ void handleCameraShutter() {
     if (TinyKeyBLE::sendConsumerKey(0x00E9)) { // Volume Up triggers Android Camera shutter
       shots++;
       flashUntil = millis() + 250;
+      Buzzer::playShutter();
     }
   }
 
@@ -3464,18 +3817,72 @@ namespace StudentTools {
 }
 
 void handleUtilitiesMenu() {
+  constexpr uint8_t UTIL_COUNT = 3;
   if (input.justPressed(BTN_B)) { appState = STATE_MAIN_MENU; return; }
-  if (input.repeatNav(BTN_UP) || input.repeatNav(BTN_DOWN)) utilCursor = 1 - utilCursor;
+  if (input.repeatNav(BTN_UP))   utilCursor = (utilCursor == 0) ? (UTIL_COUNT - 1) : (utilCursor - 1);
+  if (input.repeatNav(BTN_DOWN)) utilCursor = (utilCursor + 1) % UTIL_COUNT;
   if (input.justPressed(BTN_A)) {
-    appState = (utilCursor == 0) ? STATE_STOPWATCH : STATE_TIMER;
+    if (utilCursor == 0) appState = STATE_STOPWATCH;
+    else if (utilCursor == 1) appState = STATE_TIMER;
+    else appState = STATE_ALARM;
     return;
   }
 
   display.clearDisplay();
-  const char* opts[2] = { "STOPWATCH", "CUSTOM TIMER" };
-  for (uint8_t i = 0; i < 2; i++) {
-    drawCleanMenuRow(i, i == utilCursor, opts[i]);
+  char almRight[8];
+  if (settings.alarmEnabled) snprintf(almRight, sizeof(almRight), "%02u:%02u", settings.alarmHour, settings.alarmMin);
+  else strcpy(almRight, "OFF");
+  const char* opts[UTIL_COUNT] = { "STOPWATCH", "CUSTOM TIMER", "ALARM" };
+  const char* rTxt[UTIL_COUNT] = { "", "", almRight };
+  for (uint8_t i = 0; i < UTIL_COUNT; i++) {
+    drawCleanMenuRow(i, i == utilCursor, opts[i], rTxt[i]);
   }
+  display.display();
+}
+
+void handleAlarm() {
+  static uint8_t field = 0; // 0 = hour, 1 = min
+  if (input.justPressed(BTN_B)) {
+    saveSettings();
+    appState = STATE_UTILITIES;
+    return;
+  }
+  if (input.justPressed(BTN_LEFT) || input.justPressed(BTN_RIGHT)) {
+    field = 1 - field;
+  }
+  if (input.repeatNav(BTN_UP)) {
+    if (field == 0) settings.alarmHour = (settings.alarmHour + 1) % 24;
+    else settings.alarmMin = (settings.alarmMin + 1) % 60;
+    saveSettings();
+  }
+  if (input.repeatNav(BTN_DOWN)) {
+    if (field == 0) settings.alarmHour = (settings.alarmHour + 23) % 24;
+    else settings.alarmMin = (settings.alarmMin + 59) % 60;
+    saveSettings();
+  }
+  if (input.justPressed(BTN_A)) {
+    settings.alarmEnabled = !settings.alarmEnabled;
+    saveSettings();
+    Buzzer::playGeneralSfx(settings.alarmEnabled ? 1100 : 600, 35);
+  }
+
+  display.clearDisplay();
+  drawStatusBar("ALARM");
+  char tbuf[8];
+  snprintf(tbuf, sizeof(tbuf), "%02u:%02u", settings.alarmHour, settings.alarmMin);
+  drawCenteredText(tbuf, 17, 2, SSD1306_WHITE);
+  // Highlight active HH or MM field with underline
+  int16_t ulX = (field == 0) ? 34 : 70;
+  display.fillRect(ulX, 34, 24, 2, SSD1306_WHITE);
+
+  if (settings.alarmEnabled) {
+    display.fillRoundRect(34, 39, 60, 11, 3, SSD1306_WHITE);
+    drawCenteredText("ALARM ON", 41, 1, SSD1306_BLACK);
+  } else {
+    display.drawRoundRect(34, 39, 60, 11, 3, SSD1306_WHITE);
+    drawCenteredText("ALARM OFF", 41, 1, SSD1306_WHITE);
+  }
+  drawHintBar("L/R:HrMn U/D", "A:On/Off");
   display.display();
 }
 
@@ -3518,7 +3925,7 @@ void handleStopwatch() {
 
 void handleTimer() {
   using namespace StudentTools;
-  if (input.justPressed(BTN_B)) { tmAlarm = false; appState = STATE_UTILITIES; return; }
+  if (input.justPressed(BTN_B)) { tmAlarm = false; Buzzer::stop(); appState = STATE_UTILITIES; return; }
 
   uint32_t now = millis();
   if (tmRunning) {
@@ -3526,9 +3933,13 @@ void handleTimer() {
     tmLastTickMs = now;
     if (dt >= tmRemMs) {
       tmRemMs = 0; tmRunning = false; tmAlarm = true;
+      Buzzer::playTimerEnd();
     } else {
       tmRemMs -= dt;
     }
+  }
+  if (tmAlarm && !Buzzer::isBusy()) {
+    Buzzer::playTimerEnd();
   }
 
   if (!tmRunning && !tmAlarm) {
@@ -3547,11 +3958,11 @@ void handleTimer() {
   }
 
   if (input.justPressed(BTN_A)) {
-    if (tmAlarm) { tmAlarm = false; tmRemMs = tmSetSec * 1000UL; }
+    if (tmAlarm) { tmAlarm = false; Buzzer::stop(); tmRemMs = tmSetSec * 1000UL; }
     else { tmRunning = !tmRunning; tmLastTickMs = now; }
   }
   if (input.heldMs(BTN_A) > 1000) {
-    tmRunning = false; tmAlarm = false; tmRemMs = tmSetSec * 1000UL;
+    tmRunning = false; tmAlarm = false; Buzzer::stop(); tmRemMs = tmSetSec * 1000UL;
   }
 
   display.clearDisplay();
@@ -3704,7 +4115,7 @@ void handleHighScores() {
 }
 
 void handleSettings() {
-  constexpr uint8_t SET_COUNT = 7;
+  constexpr uint8_t SET_COUNT = 10;
   if (input.justPressed(BTN_B)) {
     saveSettings();
     appState = STATE_MAIN_MENU;
@@ -3722,13 +4133,16 @@ void handleSettings() {
 
   if (delta != 0) {
     switch (settingsCursor) {
-      case 0: settings.faceStyle  = (settings.faceStyle + FACE_STYLE_COUNT + delta) % FACE_STYLE_COUNT; break;
-      case 1: settings.animStyle  = (settings.animStyle + ANIM_STYLE_COUNT + delta) % ANIM_STYLE_COUNT; break;
-      case 2: settings.use24h     = !settings.use24h; break;
-      case 3: settings.brightness = (settings.brightness + 3 + delta) % 3; break;
-      case 4: settings.flipScreen = !settings.flipScreen; break;
-      case 5: settings.invertOled = !settings.invertOled; break;
-      case 6: settings.sleepMins  = (settings.sleepMins + 4 + delta) % 4; break;
+      case 0: settings.faceStyle    = (settings.faceStyle + FACE_STYLE_COUNT + delta) % FACE_STYLE_COUNT; break;
+      case 1: settings.animStyle    = (settings.animStyle + ANIM_STYLE_COUNT + delta) % ANIM_STYLE_COUNT; break;
+      case 2: settings.use24h       = !settings.use24h; break;
+      case 3: settings.brightness   = (settings.brightness + 3 + delta) % 3; break;
+      case 4: settings.flipScreen   = !settings.flipScreen; break;
+      case 5: settings.invertOled   = !settings.invertOled; break;
+      case 6: settings.sleepMins    = (settings.sleepMins + 4 + delta) % 4; break;
+      case 7: settings.soundGames   = !settings.soundGames; Buzzer::playGeneralSfx(settings.soundGames ? 1050 : 620, 28); break;
+      case 8: settings.soundNotif   = !settings.soundNotif; Buzzer::playGeneralSfx(settings.soundNotif ? 1050 : 620, 28); break;
+      case 9: settings.soundGeneral = !settings.soundGeneral; if (settings.soundGeneral) Buzzer::playGeneralSfx(1050, 28); break;
     }
     applyDisplaySettings();
     saveSettings();
@@ -3739,7 +4153,10 @@ void handleSettings() {
   static const char* const animTxt[ANIM_STYLE_COUNT] = { "NONE", "STARS", "BOUNCE", "MATRIX", "SPARK", "SNOW", "WAVE", "FIREWRK", "SCAN", "PULSE", "BLOOM", "LEAVES" };
   static const char* const brightTxt[3] = { "LOW", "MED", "HIGH" };
   static const char* const sleepTxt[4]  = { "OFF", "1M", "3M", "5M" };
-  const char* labels[SET_COUNT] = { "WATCHFACE", "HOME ANIM", "24H CLOCK", "BRIGHT", "FLIP 180", "INVERT", "AUTOSLEEP" };
+  const char* labels[SET_COUNT] = {
+    "WATCHFACE", "HOME ANIM", "24H CLOCK", "BRIGHT", "FLIP 180",
+    "INVERT", "AUTOSLEEP", "GAME SFX", "NOTIF SND", "GEN SOUND"
+  };
   const char* values[SET_COUNT] = {
     faceTxt[settings.faceStyle],
     animTxt[settings.animStyle],
@@ -3747,7 +4164,10 @@ void handleSettings() {
     brightTxt[settings.brightness],
     settings.flipScreen ? "ON" : "OFF",
     settings.invertOled ? "ON" : "OFF",
-    sleepTxt[settings.sleepMins]
+    sleepTxt[settings.sleepMins],
+    settings.soundGames ? "ON" : "OFF",
+    settings.soundNotif ? "ON" : "OFF",
+    settings.soundGeneral ? "ON" : "OFF"
   };
 
   uint8_t topIdx = (settingsCursor >= 4) ? (settingsCursor - 3) : 0;
@@ -3853,6 +4273,7 @@ void handleGameOver() {
 void setup() {
   input.begin();
   loadPersistentData();
+  Buzzer::begin();
 
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
   Wire.setClock(400000);
@@ -3873,26 +4294,67 @@ void setup() {
     TinyKeyBLE::setEnabled(true);
   }
 
-  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
+  esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
+  if (wakeCause == ESP_SLEEP_WAKEUP_EXT0) {
     uint32_t waitStart = millis();
     while (digitalRead(PIN_BTN_A) == LOW && (millis() - waitStart < 800)) delay(15);
+  } else if (wakeCause == ESP_SLEEP_WAKEUP_TIMER) {
+    checkScheduledAlerts(true);
   }
 
   appState = STATE_HOME;
+}
+
+void drawActiveAlertOverlay() {
+  uint32_t now = millis();
+  bool inv = ((now / 280) % 2) == 0;
+  display.clearDisplay();
+  if (inv) {
+    display.fillRoundRect(4, 4, 120, 56, 5, SSD1306_WHITE);
+    display.setTextColor(SSD1306_BLACK);
+  } else {
+    display.drawRoundRect(4, 4, 120, 56, 5, SSD1306_WHITE);
+    display.setTextColor(SSD1306_WHITE);
+  }
+  drawCenteredText(activeAlertTitle, 11, 1, inv ? SSD1306_BLACK : SSD1306_WHITE);
+  char line[20];
+  strncpy(line, activeAlertBody, 18);
+  line[18] = '\0';
+  drawCenteredText(line, 27, 1, inv ? SSD1306_BLACK : SSD1306_WHITE);
+  drawCenteredText("A / B: STOP", 45, 1, inv ? SSD1306_BLACK : SSD1306_WHITE);
+  display.display();
 }
 
 void loop() {
   static uint32_t lastFrameMs = 0;
   uint32_t now = millis();
   if (now - lastFrameMs < FRAME_INTERVAL_MS) {
+    Buzzer::update();
     delay(1);
     return;
   }
   lastFrameMs = now;
 
+  Buzzer::update();
   processPendingBleUpdates();
+  updateFinderTelemetry();
+  checkScheduledAlerts(false);
   input.update();
   updatePowerManagement();
+
+  if (activeAlert != ALERT_NONE) {
+    if (!Buzzer::isBusy()) {
+      if (activeAlert == ALERT_FIND_KEY) Buzzer::playFindKey();
+      else if (activeAlert == ALERT_ALARM) Buzzer::playAlarm();
+      else if (activeAlert == ALERT_REMINDER) Buzzer::playReminder();
+    }
+    if (input.justPressed(BTN_A) || input.justPressed(BTN_B) || (int32_t)(now - activeAlertUntilMs) >= 0) {
+      dismissActiveAlert();
+    } else {
+      drawActiveAlertOverlay();
+      return;
+    }
+  }
 
   switch (appState) {
     case STATE_HOME:          handleHome(); break;
@@ -3906,6 +4368,7 @@ void loop() {
     case STATE_UTILITIES:     handleUtilitiesMenu(); break;
     case STATE_STOPWATCH:     handleStopwatch(); break;
     case STATE_TIMER:         handleTimer(); break;
+    case STATE_ALARM:         handleAlarm(); break;
     case STATE_HIGH_SCORES:   handleHighScores(); break;
     case STATE_SETTINGS:      handleSettings(); break;
     case STATE_CONTROLS_TEST: handleControlsTest(); break;
