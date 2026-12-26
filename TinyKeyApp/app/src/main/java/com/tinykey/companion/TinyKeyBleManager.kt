@@ -519,12 +519,15 @@ class TinyKeyBleManager(private val context: Context) {
         enqueueWrite(CH_TIME, buf, if (silent) null else "Time synced to TinyKey")
     }
 
-    fun syncFaceConfig(face: WatchFaceStyle, anim: HomeAnimStyle, use24h: Boolean, extraGamesMask: Int) {
+    fun syncFaceConfig(face: WatchFaceStyle, anim: HomeAnimStyle, use24h: Boolean, gamesMask: Int) {
+        val cleanMask = gamesMask and ALL_GAMES_MASK
         val buf = byteArrayOf(
             face.id.toByte(),
             anim.id.toByte(),
             (if (use24h) 1 else 0).toByte(),
-            (extraGamesMask and 0x0F).toByte()
+            (cleanMask and 0xFF).toByte(),
+            ((cleanMask ushr 8) and 0xFF).toByte(),
+            ((cleanMask ushr 16) and 0xFF).toByte()
         )
         _statusLog.value = "Sending ${face.label} config..."
         enqueueWrite(CH_FACE, buf, "Applied ${face.label} face")
@@ -586,8 +589,15 @@ class TinyKeyBleManager(private val context: Context) {
         enqueueWrite(CH_NOTIF, bytes, "Synced ${items.size} notifications")
     }
 
-    fun syncExtraGames(mask: Int) {
-        enqueueWrite(CH_GAMES, byteArrayOf((mask and 0x0F).toByte()), "Updated bonus games")
+    fun syncGamesMask(mask: Int) {
+        val clean = mask and ALL_GAMES_MASK
+        val buf = byteArrayOf(
+            (clean and 0xFF).toByte(),
+            ((clean ushr 8) and 0xFF).toByte(),
+            ((clean ushr 16) and 0xFF).toByte(),
+            0
+        )
+        enqueueWrite(CH_GAMES, buf, "Updated games (${Integer.bitCount(clean)}/24)")
     }
 
     fun sendFindKeyCommand(ring: Boolean) {

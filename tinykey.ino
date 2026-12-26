@@ -120,7 +120,6 @@ enum AppState : uint8_t {
   STATE_STOPWATCH,
   STATE_TIMER,
   STATE_ALARM,
-  STATE_HIGH_SCORES,
   STATE_SETTINGS,
   STATE_CONTROLS_TEST,
   STATE_PLAYING,
@@ -197,12 +196,13 @@ static const GameMeta GAMES[GAME_COUNT] = {
 class InputManager {
 public:
   void begin() {
+    rtc_gpio_deinit((gpio_num_t)PIN_BTN_A);
     const uint8_t pins[BTN_COUNT] = {
       PIN_UP, PIN_DOWN, PIN_LEFT, PIN_RIGHT, PIN_BTN_A, PIN_BTN_B
     };
     for (uint8_t i = 0; i < BTN_COUNT; i++) {
       _pins[i] = pins[i];
-      pinMode(_pins[i], INPUT);
+      pinMode(_pins[i], (_pins[i] == PIN_BTN_A) ? INPUT_PULLUP : INPUT);
       _raw[i] = false;
       _stable[i] = false;
       _prevStable[i] = false;
@@ -323,7 +323,7 @@ struct ConsoleSettings {
   uint8_t animStyle;     // HomeAnimStyle
   bool use24h;           // 12h/24h clock format
   int16_t tzOffsetMin;   // Local timezone offset from UTC in minutes
-  uint8_t extraGamesMask;// Bitmask for bonus games 20..23
+  uint32_t gamesMask;    // 24-bit bitmask for all games 0..23
   bool alarmEnabled;     // Daily Tools alarm ON/OFF
   uint8_t alarmHour;     // 0..23
   uint8_t alarmMin;      // 0..59
@@ -364,7 +364,6 @@ uint8_t gameSelectCursor = 0;
 uint8_t reminderCursor = 0;
 uint8_t notifCursor = 0;
 uint8_t utilCursor = 0;
-uint8_t scoresCursor = 0;
 uint8_t settingsCursor = 0;
 uint8_t pauseCursor = 0;
 uint16_t lastGameScore = 0;
@@ -506,7 +505,7 @@ void saveSettings() {
   prefs.putUChar("anim", settings.animStyle);
   prefs.putBool("u24h", settings.use24h);
   prefs.putShort("tzMin", settings.tzOffsetMin);
-  prefs.putUChar("xGames", settings.extraGamesMask);
+  prefs.putULong("gMask", settings.gamesMask);
   prefs.putBool("almOn", settings.alarmEnabled);
   prefs.putUChar("almH", settings.alarmHour);
   prefs.putUChar("almM", settings.alarmMin);
@@ -640,7 +639,12 @@ void loadPersistentData() {
   if (settings.animStyle >= ANIM_STYLE_COUNT) settings.animStyle = ANIM_NONE;
   settings.use24h     = prefs.getBool("u24h", false);
   settings.tzOffsetMin = prefs.getShort("tzMin", 330);
-  settings.extraGamesMask = prefs.getUChar("xGames", 0);
+  if (prefs.isKey("gMask")) {
+    settings.gamesMask = prefs.getULong("gMask", 0x000FFFFFUL) & 0x00FFFFFFUL;
+  } else {
+    uint8_t legacyX = prefs.getUChar("xGames", 0) & 0x0F;
+    settings.gamesMask = 0x000FFFFFUL | ((uint32_t)legacyX << 20);
+  }
   settings.alarmEnabled = prefs.getBool("almOn", false);
   settings.alarmHour = prefs.getUChar("almH", 7);
   if (settings.alarmHour > 23) settings.alarmHour = 7;
@@ -668,9 +672,8 @@ void loadPersistentData() {
 
 uint8_t getVisibleGameIds(uint8_t outIds[GAME_COUNT]) {
   uint8_t cnt = 0;
-  for (uint8_t i = 0; i < BASE_GAME_COUNT; i++) outIds[cnt++] = i;
-  for (uint8_t b = 0; b < 4; b++) {
-    if (settings.extraGamesMask & (1 << b)) outIds[cnt++] = BASE_GAME_COUNT + b;
+  for (uint8_t i = 0; i < GAME_COUNT; i++) {
+    if (settings.gamesMask & (1UL << i)) outIds[cnt++] = i;
   }
   return cnt;
 }
@@ -790,7 +793,11 @@ namespace TinyKeyBLE {
         if (d[0] < FACE_STYLE_COUNT) settings.faceStyle = d[0];
         if (d[1] < ANIM_STYLE_COUNT) settings.animStyle = d[1];
         settings.use24h = (d[2] & 0x01) != 0;
-        if (c->getLength() >= 4) settings.extraGamesMask = d[3] & 0x0F;
+        if (c->getLength() >= 6) {
+          settings.gamesMask = ((uint32_t)d[3] | ((uint32_t)d[4] << 8) | ((uint32_t)d[5] << 16)) & 0x00FFFFFFUL;
+        } else if (c->getLength() >= 4) {
+          settings.gamesMask = (settings.gamesMask & 0x000FFFFFUL) | ((uint32_t)(d[3] & 0x0F) << 20);
+        }
         pendingFaceSave = true;
       }
     }
@@ -834,8 +841,13 @@ namespace TinyKeyBLE {
 
   class GamesCb : public BLECharacteristicCallbacks {
     void onWrite(BLECharacteristic* c) override {
-      if (c->getLength() >= 1) {
-        settings.extraGamesMask = c->getData()[0] & 0x0F;
+      size_t len = c->getLength();
+      const uint8_t* d = c->getData();
+      if (len >= 3) {
+        settings.gamesMask = ((uint32_t)d[0] | ((uint32_t)d[1] << 8) | ((uint32_t)d[2] << 16)) & 0x00FFFFFFUL;
+        pendingGamesSave = true;
+      } else if (len >= 1) {
+        settings.gamesMask = (settings.gamesMask & 0x000FFFFFUL) | ((uint32_t)(d[0] & 0x0F) << 20);
         pendingGamesSave = true;
       }
     }
@@ -861,9 +873,22 @@ namespace TinyKeyBLE {
 
   void syncCharacteristics() {
     if (!initialized) return;
-    uint8_t fbuf[4] = { settings.faceStyle, settings.animStyle, (uint8_t)(settings.use24h ? 1 : 0), settings.extraGamesMask };
-    pCharFace->setValue(fbuf, 4);
-    pCharGames->setValue(&settings.extraGamesMask, 1);
+    uint8_t fbuf[6] = {
+      settings.faceStyle,
+      settings.animStyle,
+      (uint8_t)(settings.use24h ? 1 : 0),
+      (uint8_t)(settings.gamesMask & 0xFF),
+      (uint8_t)((settings.gamesMask >> 8) & 0xFF),
+      (uint8_t)((settings.gamesMask >> 16) & 0xFF)
+    };
+    pCharFace->setValue(fbuf, 6);
+    uint8_t gbuf[4] = {
+      (uint8_t)(settings.gamesMask & 0xFF),
+      (uint8_t)((settings.gamesMask >> 8) & 0xFF),
+      (uint8_t)((settings.gamesMask >> 16) & 0xFF),
+      0
+    };
+    pCharGames->setValue(gbuf, 4);
     char rbuf[1024];
     serializeRemindersBlob(rbuf, sizeof(rbuf));
     pCharRem->setValue((const uint8_t*)rbuf, strlen(rbuf));
@@ -1161,15 +1186,6 @@ void saveHighScore(uint8_t gameId, uint16_t score) {
   } else {
     lastGameNewBest = false;
   }
-}
-
-void clearAllHighScores() {
-  prefs.begin("tinykey", false);
-  for (uint8_t i = 0; i < GAME_COUNT; i++) {
-    highScores[i] = 0;
-    prefs.putUShort(GAMES[i].nvsKey, 0);
-  }
-  prefs.end();
 }
 
 uint64_t computeNextWakeSleepUs() {
@@ -3982,10 +3998,10 @@ void handleTimer() {
 }
 
 // ----------------------------------------------------------------------------
-// Updated Main Menu, Game Select, High Scores, Settings
+// Updated Main Menu, Game Select, Settings
 // ----------------------------------------------------------------------------
 void handleMainMenu() {
-  constexpr uint8_t MENU_COUNT = 12;
+  constexpr uint8_t MENU_COUNT = 11;
   static const char* const items[MENU_COUNT] = {
     "GAMES",
     "REMINDERS",
@@ -3995,7 +4011,6 @@ void handleMainMenu() {
     "CAMERA KEY",
     "TOOLS",
     "BLUETOOTH",
-    "HIGH SCORES",
     "SETTINGS",
     "BTN TEST",
     "SLEEP"
@@ -4022,10 +4037,9 @@ void handleMainMenu() {
         TinyKeyBLE::setEnabled(!settings.bleEnabled);
         saveSettings();
         break;
-      case 8: appState = STATE_HIGH_SCORES; break;
-      case 9: settingsCursor = 0; appState = STATE_SETTINGS; break;
-      case 10: appState = STATE_CONTROLS_TEST; break;
-      case 11: enterDeepSleep(); break;
+      case 8: settingsCursor = 0; appState = STATE_SETTINGS; break;
+      case 9: appState = STATE_CONTROLS_TEST; break;
+      case 10: enterDeepSleep(); break;
     }
     return;
   }
@@ -4055,12 +4069,25 @@ void handleMainMenu() {
 void handleGameSelect() {
   uint8_t visIds[GAME_COUNT];
   uint8_t visCount = getVisibleGameIds(visIds);
-  if (gameSelectCursor >= visCount) gameSelectCursor = 0;
 
   if (input.justPressed(BTN_B)) {
     appState = STATE_MAIN_MENU;
     return;
   }
+  if (visCount == 0) {
+    display.clearDisplay();
+    drawStatusBar("GAMES");
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(16, 28);
+    display.print(F("No games enabled"));
+    display.setCursor(14, 42);
+    display.print(F("Enable in Phone App"));
+    display.display();
+    return;
+  }
+
+  if (gameSelectCursor >= visCount) gameSelectCursor = 0;
   if (input.repeatNav(BTN_UP)) {
     gameSelectCursor = (gameSelectCursor == 0) ? (visCount - 1) : (gameSelectCursor - 1);
   } else if (input.repeatNav(BTN_DOWN)) {
@@ -4084,32 +4111,6 @@ void handleGameSelect() {
     char hsBuf[10];
     snprintf(hsBuf, sizeof(hsBuf), "%u", highScores[id]);
     drawCleanMenuRow(row, pos == gameSelectCursor, GAMES[id].title, hsBuf);
-  }
-  display.display();
-}
-
-void handleHighScores() {
-  uint8_t visIds[GAME_COUNT];
-  uint8_t visCount = getVisibleGameIds(visIds);
-  if (scoresCursor >= visCount) scoresCursor = 0;
-
-  if (input.justPressed(BTN_B)) { appState = STATE_MAIN_MENU; return; }
-  if (input.repeatNav(BTN_UP))   scoresCursor = (scoresCursor == 0) ? (visCount - 1) : (scoresCursor - 1);
-  if (input.repeatNav(BTN_DOWN)) scoresCursor = (scoresCursor + 1) % visCount;
-  if (input.repeatNav(BTN_LEFT))  scoresCursor = (scoresCursor >= 4) ? (scoresCursor - 4) : 0;
-  if (input.repeatNav(BTN_RIGHT)) scoresCursor = min((int)visCount - 1, (int)scoresCursor + 4);
-  if (input.heldMs(BTN_A) > 1200) clearAllHighScores();
-
-  uint8_t topIdx = (scoresCursor >= 4) ? (scoresCursor - 3) : 0;
-
-  display.clearDisplay();
-  for (uint8_t row = 0; row < 4; row++) {
-    uint8_t pos = topIdx + row;
-    if (pos >= visCount) break;
-    uint8_t id = visIds[pos];
-    char buf[10];
-    snprintf(buf, sizeof(buf), "%u", highScores[id]);
-    drawCleanMenuRow(row, pos == scoresCursor, GAMES[id].title, buf);
   }
   display.display();
 }
@@ -4369,7 +4370,6 @@ void loop() {
     case STATE_STOPWATCH:     handleStopwatch(); break;
     case STATE_TIMER:         handleTimer(); break;
     case STATE_ALARM:         handleAlarm(); break;
-    case STATE_HIGH_SCORES:   handleHighScores(); break;
     case STATE_SETTINGS:      handleSettings(); break;
     case STATE_CONTROLS_TEST: handleControlsTest(); break;
     case STATE_PAUSED:        handlePauseMenu(); break;

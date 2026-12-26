@@ -80,16 +80,39 @@ data class SavedFaceItem(
     val customBytes: ByteArray? = null
 )
 
-data class BonusGameDef(
+data class TinyKeyGameDef(
     val bitIndex: Int,
     val title: String,
     val description: String,
     val controls: String
 )
 
-val BONUS_GAMES = listOf(
-    BonusGameDef(0, "Tic-Tac-Toe", "3x3 X vs O smart AI", "D-Pad:Cursor  A:Place"),
-    BonusGameDef(1, "Blackjack 21", "Casino 21 with chip bankroll", "Up:Hit  Dn:Stand  A:Deal"),
-    BonusGameDef(2, "Reaction Test", "5-round reflex timer (ms)", "A:Hit on Flash"),
-    BonusGameDef(3, "Word Guess", "Tech/retro 5-letter hangman", "L/R:Letter  A:Guess")
+const val DEFAULT_GAMES_MASK = 0x000FFFFF
+const val ALL_GAMES_MASK = 0x00FFFFFF
+
+val ALL_GAMES = listOf(
+    TinyKeyGameDef(0,  "Snake",         "Classic growing snake",        "D-Pad:Move  A:Boost"),
+    TinyKeyGameDef(1,  "Tetris",        "Falling tetromino stacker",    "L/R:Move  A/Up:Rot"),
+    TinyKeyGameDef(2,  "Pong",          "Retro arcade paddle duel",     "Up/Dn:Move Paddle"),
+    TinyKeyGameDef(3,  "Flappy Bird",   "Tap to fly through pipes",     "A/Up:Flap"),
+    TinyKeyGameDef(4,  "Space Invaders","Defend wave by wave",          "L/R:Move  A:Shoot"),
+    TinyKeyGameDef(5,  "Star Shooter",  "Side-scroll space blaster",    "D-Pad:Fly  A:Laser"),
+    TinyKeyGameDef(6,  "Cyber Runner",  "Endless jump & duck dash",     "A/Up:Jump  Dn:Duck"),
+    TinyKeyGameDef(7,  "Brick Breaker", "Paddle & bouncing ball",       "L/R:Move  A:Serve"),
+    TinyKeyGameDef(8,  "Turbo Racer",   "3-lane highway dodge",         "L/R:Steer  A/Up:Boost"),
+    TinyKeyGameDef(9,  "Sky Dodger",    "Survive falling meteors",      "L/R:Dodge  A:Sprint"),
+    TinyKeyGameDef(10, "2048",          "4x4 sliding number merge",     "D-Pad:Slide & Merge"),
+    TinyKeyGameDef(11, "Memory Simon",  "Repeat the direction pattern", "D-Pad:Repeat"),
+    TinyKeyGameDef(12, "Frogger",       "Cross traffic & river logs",   "D-Pad:Hop to Bays"),
+    TinyKeyGameDef(13, "Asteroids",     "360° thruster & rocks",        "L/R:Turn  Up:Fly  A:Fire"),
+    TinyKeyGameDef(14, "Heli Cave",     "Hold to lift through cave",    "Hold A/Up:Fly Up"),
+    TinyKeyGameDef(15, "Whack-a-Mole",  "Fast grid mole smash",         "D-Pad:Hit Moles"),
+    TinyKeyGameDef(16, "Minesweeper",   "Classic mine puzzle grid",     "A:Open  B:Flag"),
+    TinyKeyGameDef(17, "Coin Dash",     "Collect coins, evade ghosts",  "D-Pad:Move"),
+    TinyKeyGameDef(18, "Target Sniper", "Aim crosshair & fire",         "D-Pad:Aim  A:Shoot"),
+    TinyKeyGameDef(19, "Tower Stacker", "Time the block drops",         "A/Up:Drop Block"),
+    TinyKeyGameDef(20, "Tic-Tac-Toe",   "3x3 X vs O smart AI",          "D-Pad:Cursor  A:Place"),
+    TinyKeyGameDef(21, "Blackjack 21",  "Casino 21 with chip bankroll", "Up:Hit  Dn:Stand  A:Deal"),
+    TinyKeyGameDef(22, "Reaction Test", "5-round reflex timer (ms)",    "A:Hit on Flash"),
+    TinyKeyGameDef(23, "Word Guess",    "Tech/retro 5-letter hangman",  "L/R:Letter  A:Guess")
 )

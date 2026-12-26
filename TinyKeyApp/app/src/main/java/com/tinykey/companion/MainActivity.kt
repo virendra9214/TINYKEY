@@ -59,6 +59,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -163,7 +165,15 @@ fun TinyKeyRootApp(app: TinyKeyApplication) {
         mutableStateOf(HomeAnimStyle.entries.firstOrNull { it.id == id } ?: HomeAnimStyle.STARS)
     }
     var use24h by remember { mutableStateOf(prefs.getBoolean("use_24h", false)) }
-    var extraGamesMask by remember { mutableIntStateOf(prefs.getInt("extra_games", 0)) }
+    var gamesMask by remember {
+        val mask = if (prefs.contains("games_mask24")) {
+            prefs.getInt("games_mask24", DEFAULT_GAMES_MASK) and ALL_GAMES_MASK
+        } else {
+            val legacyBonus = prefs.getInt("extra_games", 0) and 0x0F
+            DEFAULT_GAMES_MASK or (legacyBonus shl 20)
+        }
+        mutableIntStateOf(mask)
+    }
 
     var customBytes by remember {
         val b64 = prefs.getString("custom_img_b64", null)
@@ -230,7 +240,7 @@ fun TinyKeyRootApp(app: TinyKeyApplication) {
             .putInt("face_id", activeFace.id)
             .putInt("anim_id", activeAnim.id)
             .putBoolean("use_24h", use24h)
-            .putInt("extra_games", extraGamesMask)
+            .putInt("games_mask24", gamesMask and ALL_GAMES_MASK)
             .putString("reminders", remArr.toString())
             .putString("saved_faces", faceArr.toString())
             .apply {
@@ -254,7 +264,7 @@ fun TinyKeyRootApp(app: TinyKeyApplication) {
                 lastUploadedImgBytes = it
             }
         }
-        ble.syncFaceConfig(activeFace, activeAnim, use24h, extraGamesMask)
+        ble.syncFaceConfig(activeFace, activeAnim, use24h, gamesMask)
         ble.syncReminders(reminders)
         TinyKeyNotificationListener.syncActiveSelected(context)
     }
@@ -345,8 +355,10 @@ fun TinyKeyRootApp(app: TinyKeyApplication) {
     }
 
     val navController = rememberNavController()
-    val backStackEntry by navController.currentBackStackEntryAsState()
-    val currentRoute = backStackEntry?.destination?.route ?: AppTab.HOME.route
+    val backStackEntryState = navController.currentBackStackEntryAsState()
+    val currentRouteState = remember {
+        derivedStateOf { backStackEntryState.value?.destination?.route ?: AppTab.HOME.route }
+    }
 
     // Keep Drawing Board state alive in memory across Android NavHost transitions
     var drawPixels by remember { mutableStateOf(BooleanArray(OledBitmapEngine.W * OledBitmapEngine.H)) }
@@ -364,12 +376,12 @@ fun TinyKeyRootApp(app: TinyKeyApplication) {
 
     val animatedBg by animateColorAsState(
         targetValue = theme.bg,
-        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
         label = "scaffoldBg"
     )
     val animatedAccent by animateColorAsState(
         targetValue = theme.accent,
-        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
         label = "scaffoldAccent"
     )
 
@@ -377,15 +389,18 @@ fun TinyKeyRootApp(app: TinyKeyApplication) {
         route == AppTab.HOME.route -> 0
         route == AppTab.FACES.route -> 1
         route == AppTab.DRAW.route -> 2
-        else -> 3
+        route == MoreSubPage.HUB.route -> 3
+        else -> 4
     }
     var lastBaseTabIndex by remember { mutableIntStateOf(0) }
     var tabSlideDir by remember { mutableIntStateOf(1) }
-    LaunchedEffect(currentRoute) {
-        val idx = tabOrder(currentRoute)
-        if (idx != lastBaseTabIndex) {
-            tabSlideDir = if (idx > lastBaseTabIndex) 1 else -1
-            lastBaseTabIndex = idx
+    LaunchedEffect(Unit) {
+        snapshotFlow { currentRouteState.value }.collect { route ->
+            val idx = tabOrder(route)
+            if (idx != lastBaseTabIndex) {
+                tabSlideDir = if (idx > lastBaseTabIndex) 1 else -1
+                lastBaseTabIndex = idx
+            }
         }
     }
 
@@ -400,22 +415,23 @@ fun TinyKeyRootApp(app: TinyKeyApplication) {
             containerColor = animatedBg,
             contentWindowInsets = WindowInsets.safeDrawing,
             bottomBar = {
+                val activeRoute = currentRouteState.value
                 NavigationBar(containerColor = Color(0xFF0E0E10)) {
                     AppTab.entries.forEach { tab ->
                         val selected = if (tab == AppTab.MORE) {
-                            currentRoute.startsWith(AppTab.MORE.route)
+                            activeRoute.startsWith(AppTab.MORE.route)
                         } else {
-                            currentRoute == tab.route
+                            activeRoute == tab.route
                         }
                         val iconScale by animateFloatAsState(
-                            targetValue = if (selected) 1.14f else 1f,
-                            animationSpec = spring(dampingRatio = 0.56f, stiffness = 460f),
+                            targetValue = if (selected) 1.08f else 1f,
+                            animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing),
                             label = "navIcon_${tab.route}"
                         )
                         NavigationBarItem(
                             selected = selected,
                             onClick = {
-                                if (tab == AppTab.MORE && currentRoute.startsWith("utilities/")) {
+                                if (tab == AppTab.MORE && activeRoute.startsWith("utilities/")) {
                                     navController.popBackStack(AppTab.MORE.route, inclusive = false)
                                 } else {
                                     navigateTopTab(tab.route)
@@ -453,16 +469,28 @@ fun TinyKeyRootApp(app: TinyKeyApplication) {
                 }
             }
         ) { innerPad ->
-            // Preload all 4 main tab composables in RAM after first frame so tab switching is instant
-            var preloadTabsInMemory by remember { mutableStateOf(false) }
-            LaunchedEffect(Unit) {
-                kotlinx.coroutines.delay(90)
-                preloadTabsInMemory = true
+            // Stagger page preloading one-by-one after launch frame so UI stays responsive on low-end CPUs
+            val preloadOrder = remember {
+                listOf(
+                    AppTab.FACES.route,
+                    AppTab.DRAW.route,
+                    MoreSubPage.HUB.route,
+                    MoreSubPage.GAMES.route,
+                    MoreSubPage.REMINDERS.route,
+                    MoreSubPage.THEMES.route,
+                    MoreSubPage.BLUETOOTH.route,
+                    MoreSubPage.FIND_KEY.route,
+                    MoreSubPage.NOTIFICATIONS.route
+                )
             }
-            val isOnBaseTab = currentRoute == AppTab.HOME.route ||
-                currentRoute == AppTab.FACES.route ||
-                currentRoute == AppTab.DRAW.route ||
-                currentRoute == MoreSubPage.HUB.route
+            var preloadedStage by remember { mutableIntStateOf(0) }
+            LaunchedEffect(Unit) {
+                kotlinx.coroutines.delay(450)
+                for (i in 1..preloadOrder.size) {
+                    preloadedStage = i
+                    kotlinx.coroutines.delay(180)
+                }
+            }
 
             Box(
                 modifier = Modifier
@@ -470,43 +498,51 @@ fun TinyKeyRootApp(app: TinyKeyApplication) {
                     .padding(innerPad)
                     .background(animatedBg)
             ) {
+                // Opaque touch-shield between hidden preloaded slots (z=0) and active visible slot (z=2)
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .zIndex(1f)
+                        .background(animatedBg)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {}
+                        )
+                )
+
                 @Composable
-                fun PreloadedTabSlot(tabRoute: String, content: @Composable (Boolean) -> Unit) {
-                    val active = currentRoute == tabRoute
-                    val progress by animateFloatAsState(
+                fun PreloadedTabSlot(
+                    tabRoute: String,
+                    allowPreload: Boolean,
+                    content: @Composable (() -> Boolean) -> Unit
+                ) {
+                    val active by remember(tabRoute) {
+                        derivedStateOf { currentRouteState.value == tabRoute }
+                    }
+                    val activeProvider = remember(tabRoute) { { currentRouteState.value == tabRoute } }
+                    val progressState = animateFloatAsState(
                         targetValue = if (active) 1f else 0f,
-                        animationSpec = tween(190, easing = FastOutSlowInEasing),
+                        animationSpec = tween(110, easing = FastOutSlowInEasing),
                         label = "tabProg_$tabRoute"
                     )
-                    val shouldCompose = active || preloadTabsInMemory
-                    if (shouldCompose) {
+                    if (active || allowPreload) {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .layout { measurable, constraints ->
-                                    val placeable = measurable.measure(constraints)
-                                    if (!active && progress <= 0.01f) {
-                                        layout(0, 0) {}
-                                    } else {
-                                        layout(placeable.width, placeable.height) {
-                                            placeable.placeWithLayer(0, 0) {
-                                                val sign = if (active) tabSlideDir else -tabSlideDir
-                                                val s = 0.985f + 0.015f * progress
-                                                alpha = progress
-                                                translationX = (1f - progress) * 32f * sign
-                                                scaleX = s
-                                                scaleY = s
-                                            }
-                                        }
-                                    }
+                                .zIndex(if (active) 2f else 0f)
+                                .graphicsLayer {
+                                    val p = progressState.value
+                                    alpha = if (active) p else 0f
+                                    translationX = if (active && p < 0.999f) (1f - p) * 16f * tabSlideDir else 0f
                                 }
                         ) {
-                            content(active)
+                            content(activeProvider)
                         }
                     }
                 }
 
-                PreloadedTabSlot(AppTab.HOME.route) { isActive ->
+                PreloadedTabSlot(AppTab.HOME.route, allowPreload = true) { _ ->
                     MyTinyKeyScreen(
                         theme = theme,
                         connState = connState,
@@ -516,11 +552,11 @@ fun TinyKeyRootApp(app: TinyKeyApplication) {
                         activeFace = activeFace,
                         activeAnim = activeAnim,
                         use24h = use24h,
+                        enabledGamesCount = Integer.bitCount(gamesMask and ALL_GAMES_MASK),
                         customBytes = customBytes,
                         savedFaces = savedFaces,
-                        tickMsFlow = app.tickMs,
+                        minuteBucketFlow = app.minuteBucket,
                         preloadedFaces = app.preloadedFacePreviews,
-                        isActiveTab = isActive,
                         onConnectClick = { if (isConnected) ble.disconnect() else requestConnect() },
                         onStopRinging = { phoneFinder.stopRinging() },
                         onSyncTime = {
@@ -538,7 +574,7 @@ fun TinyKeyRootApp(app: TinyKeyApplication) {
                             persistPrefs()
                             if (isConnected) {
                                 item.customBytes?.let { ble.sendCustomImage128x64(it) }
-                                ble.syncFaceConfig(activeFace, activeAnim, use24h, extraGamesMask)
+                                ble.syncFaceConfig(activeFace, activeAnim, use24h, gamesMask)
                                 Toast.makeText(context, "Applied ${item.name} to TinyKey", Toast.LENGTH_SHORT).show()
                             } else {
                                 Toast.makeText(context, "Previewing ${item.name} (Connect BT to send)", Toast.LENGTH_SHORT).show()
@@ -562,7 +598,7 @@ fun TinyKeyRootApp(app: TinyKeyApplication) {
                     )
                 }
 
-                PreloadedTabSlot(AppTab.FACES.route) { isActive ->
+                PreloadedTabSlot(AppTab.FACES.route, allowPreload = preloadedStage >= 1) { isActiveFn ->
                     FaceMakerScreen(
                         theme = theme,
                         activeFace = activeFace,
@@ -570,7 +606,8 @@ fun TinyKeyRootApp(app: TinyKeyApplication) {
                         use24h = use24h,
                         customBytes = customBytes,
                         tickMsFlow = app.tickMs,
-                        isActiveTab = isActive,
+                        minuteBucketFlow = app.minuteBucket,
+                        isActiveProvider = isActiveFn,
                         isConnected = isConnected,
                         onFaceChange = { f ->
                             activeFace = f
@@ -580,19 +617,19 @@ fun TinyKeyRootApp(app: TinyKeyApplication) {
                                 val customPendingUpload = (f == WatchFaceStyle.CUSTOM_IMG || f == WatchFaceStyle.CUSTOM_CLOCK) &&
                                     customBytes != null && !customBytes.contentEquals(lastUploadedImgBytes)
                                 if (!customPendingUpload) {
-                                    ble.syncFaceConfig(f, activeAnim, use24h, extraGamesMask)
+                                    ble.syncFaceConfig(f, activeAnim, use24h, gamesMask)
                                 }
                             }
                         },
                         onAnimChange = { an ->
                             activeAnim = an
                             persistPrefs()
-                            if (isConnected) ble.syncFaceConfig(activeFace, an, use24h, extraGamesMask)
+                            if (isConnected) ble.syncFaceConfig(activeFace, an, use24h, gamesMask)
                         },
                         onUse24hChange = { u24 ->
                             use24h = u24
                             persistPrefs()
-                            if (isConnected) ble.syncFaceConfig(activeFace, activeAnim, u24, extraGamesMask)
+                            if (isConnected) ble.syncFaceConfig(activeFace, activeAnim, u24, gamesMask)
                         },
                         onCustomBytesChange = { bytes ->
                             // Preview imported/dithered/inverted photo locally; send only when Apply to TinyKey is clicked
@@ -615,14 +652,14 @@ fun TinyKeyRootApp(app: TinyKeyApplication) {
                                         lastUploadedImgBytes = it
                                     }
                                 }
-                                ble.syncFaceConfig(activeFace, activeAnim, use24h, extraGamesMask)
+                                ble.syncFaceConfig(activeFace, activeAnim, use24h, gamesMask)
                                 Toast.makeText(context, "Sent Watch Face to TinyKey!", Toast.LENGTH_SHORT).show()
                             }
                         }
                     )
                 }
 
-                PreloadedTabSlot(AppTab.DRAW.route) { _ ->
+                PreloadedTabSlot(AppTab.DRAW.route, allowPreload = preloadedStage >= 2) { isActiveFn ->
                     DrawingBoardScreen(
                         theme = theme,
                         animStyle = activeAnim,
@@ -635,7 +672,7 @@ fun TinyKeyRootApp(app: TinyKeyApplication) {
                         onAnimChange = { an ->
                             activeAnim = an
                             persistPrefs()
-                            if (isConnected) ble.syncFaceConfig(activeFace, an, use24h, extraGamesMask)
+                            if (isConnected) ble.syncFaceConfig(activeFace, an, use24h, gamesMask)
                         },
                         onSaveFace = { name, bytes1024, withClock ->
                             val style = if (withClock) WatchFaceStyle.CUSTOM_CLOCK else WatchFaceStyle.CUSTOM_IMG
@@ -655,125 +692,73 @@ fun TinyKeyRootApp(app: TinyKeyApplication) {
                             } else {
                                 ble.syncTime()
                                 ble.sendCustomImage128x64(bytes1024)
-                                ble.syncFaceConfig(style, activeAnim, use24h, extraGamesMask)
+                                ble.syncFaceConfig(style, activeAnim, use24h, gamesMask)
                                 Toast.makeText(context, "Sent Custom Drawing to TinyKey!", Toast.LENGTH_SHORT).show()
                             }
-                        }
+                        },
+                        isActiveProvider = isActiveFn
                     )
                 }
 
-                PreloadedTabSlot(MoreSubPage.HUB.route) { _ ->
-                    MoreHubScreen(
-                        app = app,
-                        ble = ble,
-                        theme = theme,
-                        page = MoreSubPage.HUB,
-                        onNavigatePage = { next -> navController.navigate(next.route) },
-                        onBackPress = { navController.popBackStack() },
-                        reminders = reminders,
-                        recentNotifs = recentNotifs,
-                        use24h = use24h,
-                        extraGamesMask = extraGamesMask,
-                        isConnected = isConnected,
-                        bonded = bonded,
-                        isRinging = isRinging,
-                        isKeyRinging = isKeyRinging,
-                        statusLog = statusLog,
-                        onRemindersMutated = {
-                            persistPrefs()
-                            if (isConnected) ble.syncReminders(reminders)
-                        },
-                        onThemeChange = {
-                            theme = it
-                            persistPrefs()
-                        },
-                        onGamesMaskChange = { newMask ->
-                            extraGamesMask = newMask
-                            persistPrefs()
-                            if (isConnected) ble.syncExtraGames(newMask)
-                        },
-                        onConnectClick = { if (isConnected) ble.disconnect() else requestConnect() },
-                        onStopRinging = { phoneFinder.stopRinging() },
-                        onToggleFindKey = { ring ->
-                            if (!isConnected) {
-                                Toast.makeText(context, "Connect to TinyKey first", Toast.LENGTH_SHORT).show()
-                                requestConnect()
-                            } else {
-                                ble.sendFindKeyCommand(ring)
+                MoreSubPage.entries.forEach { subPage ->
+                    val stageIdx = preloadOrder.indexOf(subPage.route) + 1
+                    val allowPre = stageIdx > 0 && preloadedStage >= stageIdx
+                    PreloadedTabSlot(subPage.route, allowPreload = allowPre) { isActiveFn ->
+                        MoreHubScreen(
+                            app = app,
+                            ble = ble,
+                            theme = theme,
+                            page = subPage,
+                            isActiveProvider = isActiveFn,
+                            onNavigatePage = { next -> navController.navigate(next.route) },
+                            onBackPress = { navController.popBackStack() },
+                            reminders = reminders,
+                            recentNotifs = recentNotifs,
+                            use24h = use24h,
+                            gamesMask = gamesMask,
+                            isConnected = isConnected,
+                            bonded = bonded,
+                            isRinging = isRinging,
+                            isKeyRinging = isKeyRinging,
+                            statusLog = statusLog,
+                            onRemindersMutated = {
+                                persistPrefs()
+                                if (isConnected) ble.syncReminders(reminders)
+                            },
+                            onThemeChange = {
+                                theme = it
+                                persistPrefs()
+                            },
+                            onGamesMaskChange = { newMask ->
+                                gamesMask = newMask and ALL_GAMES_MASK
+                                persistPrefs()
+                                if (isConnected) ble.syncGamesMask(gamesMask)
+                            },
+                            onConnectClick = { if (isConnected) ble.disconnect() else requestConnect() },
+                            onStopRinging = { phoneFinder.stopRinging() },
+                            onToggleFindKey = { ring ->
+                                if (!isConnected) {
+                                    Toast.makeText(context, "Connect to TinyKey first", Toast.LENGTH_SHORT).show()
+                                    requestConnect()
+                                } else {
+                                    ble.sendFindKeyCommand(ring)
+                                }
                             }
-                        }
-                    )
+                        )
+                    }
                 }
 
-                // Android Navigation handles route back-stack & pushes Utilities subpages smoothly
+                // Android Navigation manages back stack and route state with zero recreation overhead
                 NavHost(
                     navController = navController,
                     startDestination = AppTab.HOME.route,
-                    modifier = if (isOnBaseTab) Modifier.size(0.dp) else Modifier.fillMaxSize().background(theme.bg),
-                    enterTransition = {
-                        fadeIn(tween(180, easing = FastOutSlowInEasing)) +
-                            slideInHorizontally(tween(180, easing = FastOutSlowInEasing)) { it / 12 }
-                    },
-                    exitTransition = {
-                        fadeOut(tween(140, easing = FastOutSlowInEasing)) +
-                            slideOutHorizontally(tween(140, easing = FastOutSlowInEasing)) { -it / 16 }
-                    },
-                    popEnterTransition = {
-                        fadeIn(tween(180, easing = FastOutSlowInEasing)) +
-                            slideInHorizontally(tween(180, easing = FastOutSlowInEasing)) { -it / 12 }
-                    },
-                    popExitTransition = {
-                        fadeOut(tween(140, easing = FastOutSlowInEasing)) +
-                            slideOutHorizontally(tween(140, easing = FastOutSlowInEasing)) { it / 12 }
-                    }
+                    modifier = Modifier.size(0.dp)
                 ) {
                     composable(AppTab.HOME.route) {}
                     composable(AppTab.FACES.route) {}
                     composable(AppTab.DRAW.route) {}
-                    composable(MoreSubPage.HUB.route) {}
-                    MoreSubPage.entries.filter { it != MoreSubPage.HUB }.forEach { subPage ->
-                        composable(subPage.route) {
-                            MoreHubScreen(
-                                app = app,
-                                ble = ble,
-                                theme = theme,
-                                page = subPage,
-                                onNavigatePage = { next -> navController.navigate(next.route) },
-                                onBackPress = { navController.popBackStack() },
-                                reminders = reminders,
-                                recentNotifs = recentNotifs,
-                                use24h = use24h,
-                                extraGamesMask = extraGamesMask,
-                                isConnected = isConnected,
-                                bonded = bonded,
-                                isRinging = isRinging,
-                                isKeyRinging = isKeyRinging,
-                                statusLog = statusLog,
-                                onRemindersMutated = {
-                                    persistPrefs()
-                                    if (isConnected) ble.syncReminders(reminders)
-                                },
-                                onThemeChange = {
-                                    theme = it
-                                    persistPrefs()
-                                },
-                                onGamesMaskChange = { newMask ->
-                                    extraGamesMask = newMask
-                                    persistPrefs()
-                                    if (isConnected) ble.syncExtraGames(newMask)
-                                },
-                                onConnectClick = { if (isConnected) ble.disconnect() else requestConnect() },
-                                onStopRinging = { phoneFinder.stopRinging() },
-                                onToggleFindKey = { ring ->
-                                    if (!isConnected) {
-                                        Toast.makeText(context, "Connect to TinyKey first", Toast.LENGTH_SHORT).show()
-                                        requestConnect()
-                                    } else {
-                                        ble.sendFindKeyCommand(ring)
-                                    }
-                                }
-                            )
-                        }
+                    MoreSubPage.entries.forEach { subPage ->
+                        composable(subPage.route) {}
                     }
                 }
             }
@@ -791,11 +776,11 @@ private fun MyTinyKeyScreen(
     activeFace: WatchFaceStyle,
     activeAnim: HomeAnimStyle,
     use24h: Boolean,
+    enabledGamesCount: Int,
     customBytes: ByteArray?,
     savedFaces: List<SavedFaceItem>,
-    tickMsFlow: StateFlow<Long>,
+    minuteBucketFlow: StateFlow<Long>,
     preloadedFaces: Map<WatchFaceStyle, Bitmap>,
-    isActiveTab: Boolean,
     onConnectClick: () -> Unit,
     onStopRinging: () -> Unit,
     onSyncTime: () -> Unit,
@@ -814,7 +799,7 @@ private fun MyTinyKeyScreen(
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // Apple Watch-inspired Header with White TinyKey Hero Render
+        // Watch-style Header with White TinyKey Hero Render
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -834,7 +819,7 @@ private fun MyTinyKeyScreen(
                             TinyKeyBleManager.ConnState.CONNECTING -> Color(0xFF3A2D12)
                             else -> Color(0xFF2C2C2E)
                         },
-                        animationSpec = tween(240),
+                        animationSpec = tween(160),
                         label = "blePillBg"
                     )
                     val dotColor by animateColorAsState(
@@ -844,22 +829,9 @@ private fun MyTinyKeyScreen(
                             TinyKeyBleManager.ConnState.CONNECTING -> Color(0xFFFF9F0A)
                             else -> Color(0xFF8E8E93)
                         },
-                        animationSpec = tween(240),
+                        animationSpec = tween(160),
                         label = "bleDotColor"
                     )
-                    val dotPulse = if (isActiveTab && connState != TinyKeyBleManager.ConnState.DISCONNECTED) {
-                        val inf = rememberInfiniteTransition(label = "bleDotPulse")
-                        val p by inf.animateFloat(
-                            initialValue = 0.85f,
-                            targetValue = 1.22f,
-                            animationSpec = infiniteRepeatable(
-                                animation = tween(if (isConnected) 1500 else 650, easing = FastOutSlowInEasing),
-                                repeatMode = RepeatMode.Reverse
-                            ),
-                            label = "bleDotScale"
-                        )
-                        p
-                    } else 1f
                     Surface(
                         color = pillColor,
                         shape = RoundedCornerShape(20.dp),
@@ -872,10 +844,6 @@ private fun MyTinyKeyScreen(
                             Box(
                                 Modifier
                                     .size(8.dp)
-                                    .graphicsLayer {
-                                        scaleX = dotPulse
-                                        scaleY = dotPulse
-                                    }
                                     .clip(CircleShape)
                                     .background(dotColor)
                             )
@@ -887,7 +855,7 @@ private fun MyTinyKeyScreen(
                                     TinyKeyBleManager.ConnState.CONNECTING -> "Connecting..."
                                     else -> "Tap to Connect"
                                 },
-                                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+                                transitionSpec = { fadeIn(tween(120)) togetherWith fadeOut(tween(100)) },
                                 label = "bleLabelAnim"
                             ) { labelText ->
                                 Text(
@@ -965,7 +933,7 @@ private fun MyTinyKeyScreen(
             )
         }
 
-        val minuteBucket = if (isActiveTab) (tickMsFlow.collectAsState().value / 60000L) else 0L
+        val minuteBucket by minuteBucketFlow.collectAsState()
         Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -983,13 +951,13 @@ private fun MyTinyKeyScreen(
                 val faceInteraction = remember { MutableInteractionSource() }
                 val facePressed by faceInteraction.collectIsPressedAsState()
                 val faceScale by animateFloatAsState(
-                    targetValue = if (facePressed) 0.95f else 1f,
-                    animationSpec = spring(dampingRatio = 0.65f, stiffness = 620f),
+                    targetValue = if (facePressed) 0.97f else 1f,
+                    animationSpec = tween(durationMillis = 80, easing = FastOutSlowInEasing),
                     label = "faceCardScale_$idx"
                 )
                 val borderCol by animateColorAsState(
                     targetValue = if (isSel) theme.accent else Color(0xFF2C2C2E),
-                    animationSpec = tween(220),
+                    animationSpec = tween(140),
                     label = "faceCardBorder_$idx"
                 )
                 Box(
@@ -1046,9 +1014,9 @@ private fun MyTinyKeyScreen(
             }
         }
 
-        // Grouped Apple Watch-style Menu Rows
+        // Grouped Menu Rows
         SectionCard(theme.card) {
-            AppleSettingsRow(
+            SettingsListRow(
                 icon = Icons.Default.Brush,
                 iconBg = Color(0xFFFF9F0A),
                 title = "Drawing Board",
@@ -1056,7 +1024,7 @@ private fun MyTinyKeyScreen(
                 onClick = { onNavigateTab(AppTab.DRAW) }
             )
             HorizontalDivider(color = Color(0xFF2C2C2E), modifier = Modifier.padding(start = 56.dp))
-            AppleSettingsRow(
+            SettingsListRow(
                 icon = Icons.Default.Style,
                 iconBg = Color(0xFFBF5AF2),
                 title = "Face Maker & Custom Photo",
@@ -1065,7 +1033,7 @@ private fun MyTinyKeyScreen(
                 onClick = { onNavigateTab(AppTab.FACES) }
             )
             HorizontalDivider(color = Color(0xFF2C2C2E), modifier = Modifier.padding(start = 56.dp))
-            AppleSettingsRow(
+            SettingsListRow(
                 icon = Icons.Default.Alarm,
                 iconBg = Color(0xFFFF3B30),
                 title = "Reminders",
@@ -1073,7 +1041,7 @@ private fun MyTinyKeyScreen(
                 onClick = { onNavigateMore(MoreSubPage.REMINDERS) }
             )
             HorizontalDivider(color = Color(0xFF2C2C2E), modifier = Modifier.padding(start = 56.dp))
-            AppleSettingsRow(
+            SettingsListRow(
                 icon = Icons.Default.Notifications,
                 iconBg = Color(0xFF30D158),
                 title = "App Notifications",
@@ -1083,7 +1051,7 @@ private fun MyTinyKeyScreen(
         }
 
         SectionCard(theme.card) {
-            AppleSettingsRow(
+            SettingsListRow(
                 icon = Icons.Default.Palette,
                 iconBg = Color(0xFF0A84FF),
                 title = "App Themes",
@@ -1091,15 +1059,15 @@ private fun MyTinyKeyScreen(
                 onClick = { onNavigateMore(MoreSubPage.THEMES) }
             )
             HorizontalDivider(color = Color(0xFF2C2C2E), modifier = Modifier.padding(start = 56.dp))
-            AppleSettingsRow(
+            SettingsListRow(
                 icon = Icons.Default.SportsEsports,
                 iconBg = Color(0xFF30D158),
-                title = "Games & Add-ons",
-                subtitle = "Add bonus mini-games via BLE",
+                title = "Games",
+                subtitle = "$enabledGamesCount/24 enabled via BLE",
                 onClick = { onNavigateMore(MoreSubPage.GAMES) }
             )
             HorizontalDivider(color = Color(0xFF2C2C2E), modifier = Modifier.padding(start = 56.dp))
-            AppleSettingsRow(
+            SettingsListRow(
                 icon = Icons.Default.Bluetooth,
                 iconBg = Color(0xFF5E5CE6),
                 title = "Bluetooth, Music & Camera",
@@ -1118,7 +1086,8 @@ private fun FaceMakerScreen(
     use24h: Boolean,
     customBytes: ByteArray?,
     tickMsFlow: StateFlow<Long>,
-    isActiveTab: Boolean,
+    minuteBucketFlow: StateFlow<Long>,
+    isActiveProvider: () -> Boolean,
     isConnected: Boolean,
     onFaceChange: (WatchFaceStyle) -> Unit,
     onAnimChange: (HomeAnimStyle) -> Unit,
@@ -1183,8 +1152,13 @@ private fun FaceMakerScreen(
         }
     }
 
-    val tickMs = if (isActiveTab) tickMsFlow.collectAsState().value else System.currentTimeMillis()
-    val livePreviewBmp = remember(activeFace, activeAnim, use24h, customBytes, tickMs / 250L) {
+    val liveTicksNeeded by remember(activeAnim, activeFace) {
+        derivedStateOf { isActiveProvider() && (activeAnim != HomeAnimStyle.NONE || activeFace == WatchFaceStyle.SECONDS) }
+    }
+    val tickMs = if (liveTicksNeeded) tickMsFlow.collectAsState().value else System.currentTimeMillis()
+    val minuteVal = if (!liveTicksNeeded) minuteBucketFlow.collectAsState().value else 0L
+    val tickBucket = if (liveTicksNeeded) tickMs / 250L else minuteVal
+    val livePreviewBmp = remember(activeFace, activeAnim, use24h, customBytes, tickBucket) {
         OledBitmapEngine.renderWatchFacePreview(activeFace, activeAnim, use24h, customBytes, tickMs)
     }
 
@@ -1500,12 +1474,13 @@ private fun MoreHubScreen(
     ble: TinyKeyBleManager,
     theme: AppThemePalette,
     page: MoreSubPage,
+    isActiveProvider: () -> Boolean,
     onNavigatePage: (MoreSubPage) -> Unit,
     onBackPress: () -> Unit,
     reminders: MutableList<ReminderItem>,
     recentNotifs: List<NotifEntry>,
     use24h: Boolean,
-    extraGamesMask: Int,
+    gamesMask: Int,
     isConnected: Boolean,
     bonded: Boolean,
     isRinging: Boolean,
@@ -1519,11 +1494,16 @@ private fun MoreHubScreen(
     onToggleFindKey: (Boolean) -> Unit
 ) {
     val context = LocalContext.current
+    val useLazyList = page == MoreSubPage.GAMES || page == MoreSubPage.NOTIFICATIONS
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+        modifier = if (useLazyList) {
+            Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp)
+        } else {
+            Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+        },
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         if (page != MoreSubPage.HUB) {
@@ -1541,7 +1521,7 @@ private fun MoreHubScreen(
             MoreSubPage.HUB -> {
                 Text("Utilities & Add-ons", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
                 SectionCard(theme.card) {
-                    AppleSettingsRow(
+                    SettingsListRow(
                         icon = Icons.Default.Explore,
                         iconBg = if (isKeyRinging) Color(0xFFFF3B30) else Color(0xFFFF9F0A),
                         title = "Find My Key",
@@ -1550,15 +1530,15 @@ private fun MoreHubScreen(
                         onClick = { onNavigatePage(MoreSubPage.FIND_KEY) }
                     )
                     HorizontalDivider(color = Color(0xFF2C2C2E), modifier = Modifier.padding(start = 56.dp))
-                    AppleSettingsRow(Icons.Default.Alarm, Color(0xFFFF3B30), "Reminders", "${reminders.size} items synced", onClick = { onNavigatePage(MoreSubPage.REMINDERS) })
+                    SettingsListRow(Icons.Default.Alarm, Color(0xFFFF3B30), "Reminders", "${reminders.size} items synced", onClick = { onNavigatePage(MoreSubPage.REMINDERS) })
                     HorizontalDivider(color = Color(0xFF2C2C2E), modifier = Modifier.padding(start = 56.dp))
-                    AppleSettingsRow(Icons.Default.Notifications, Color(0xFF30D158), "App Notifications", "${recentNotifs.size} active forwarded", onClick = { onNavigatePage(MoreSubPage.NOTIFICATIONS) })
+                    SettingsListRow(Icons.Default.Notifications, Color(0xFF30D158), "App Notifications", "${recentNotifs.size} active forwarded", onClick = { onNavigatePage(MoreSubPage.NOTIFICATIONS) })
                     HorizontalDivider(color = Color(0xFF2C2C2E), modifier = Modifier.padding(start = 56.dp))
-                    AppleSettingsRow(Icons.Default.Palette, Color(0xFF0A84FF), "App Themes", theme.title, onClick = { onNavigatePage(MoreSubPage.THEMES) })
+                    SettingsListRow(Icons.Default.Palette, Color(0xFF0A84FF), "App Themes", theme.title, onClick = { onNavigatePage(MoreSubPage.THEMES) })
                     HorizontalDivider(color = Color(0xFF2C2C2E), modifier = Modifier.padding(start = 56.dp))
-                    AppleSettingsRow(Icons.Default.SportsEsports, Color(0xFFFF9F0A), "Add More Games", "${Integer.bitCount(extraGamesMask)}/4 bonus enabled", onClick = { onNavigatePage(MoreSubPage.GAMES) })
+                    SettingsListRow(Icons.Default.SportsEsports, Color(0xFFFF9F0A), "Games", "${Integer.bitCount(gamesMask and ALL_GAMES_MASK)}/24 enabled", onClick = { onNavigatePage(MoreSubPage.GAMES) })
                     HorizontalDivider(color = Color(0xFF2C2C2E), modifier = Modifier.padding(start = 56.dp))
-                    AppleSettingsRow(Icons.Default.Bluetooth, Color(0xFF5E5CE6), "Bluetooth, Music & Finder", if (isConnected) "Connected" else "Tap to setup", onClick = { onNavigatePage(MoreSubPage.BLUETOOTH) })
+                    SettingsListRow(Icons.Default.Bluetooth, Color(0xFF5E5CE6), "Bluetooth, Music & Finder", if (isConnected) "Connected" else "Tap to setup", onClick = { onNavigatePage(MoreSubPage.BLUETOOTH) })
                 }
             }
 
@@ -1566,6 +1546,7 @@ private fun MoreHubScreen(
                 FindMyKeyRadarPage(
                     ble = ble,
                     theme = theme,
+                    isActiveProvider = isActiveProvider,
                     isConnected = isConnected,
                     isKeyRinging = isKeyRinging,
                     onConnectClick = onConnectClick,
@@ -1724,8 +1705,10 @@ private fun MoreHubScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                SectionCard(theme.card) {
-                    visibleApps.forEachIndexed { idx, (pkg, label) ->
+                LazyColumn(
+                    modifier = Modifier.weight(1f).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(theme.card)
+                ) {
+                    itemsIndexed(visibleApps, key = { _, it -> it.first }) { idx, (pkg, label) ->
                         val checked = pkg in selectedPkgs
                         Row(
                             modifier = Modifier
@@ -1782,13 +1765,39 @@ private fun MoreHubScreen(
             }
 
             MoreSubPage.GAMES -> {
-                Text("Add More Games", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
-                Text("Enable bonus mini-games and push them to TinyKey's Games menu.", color = Color(0xFF8E8E93), fontSize = 12.sp)
-                SectionCard(theme.card) {
-                    BONUS_GAMES.forEachIndexed { idx, g ->
-                        val enabled = (extraGamesMask and (1 shl g.bitIndex)) != 0
+                val enabledCount = Integer.bitCount(gamesMask and ALL_GAMES_MASK)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Games", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                    TextButton(
+                        onClick = {
+                            val next = if (enabledCount == ALL_GAMES.size) 0 else ALL_GAMES_MASK
+                            onGamesMaskChange(next)
+                        }
+                    ) {
+                        Text(
+                            if (enabledCount == ALL_GAMES.size) "Disable All" else "Enable All",
+                            color = theme.accent,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+                Text(
+                    "$enabledCount/24 enabled • Choose which games appear on TinyKey.",
+                    color = Color(0xFF8E8E93),
+                    fontSize = 12.sp
+                )
+                LazyColumn(
+                    modifier = Modifier.weight(1f).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(theme.card)
+                ) {
+                    itemsIndexed(ALL_GAMES, key = { _, g -> g.bitIndex }) { idx, g ->
+                        val enabled = (gamesMask and (1 shl g.bitIndex)) != 0
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
@@ -1798,13 +1807,13 @@ private fun MoreHubScreen(
                             Switch(
                                 checked = enabled,
                                 onCheckedChange = { on ->
-                                    val next = if (on) (extraGamesMask or (1 shl g.bitIndex)) else (extraGamesMask and (1 shl g.bitIndex).inv())
-                                    onGamesMaskChange(next)
+                                    val next = if (on) (gamesMask or (1 shl g.bitIndex)) else (gamesMask and (1 shl g.bitIndex).inv())
+                                    onGamesMaskChange(next and ALL_GAMES_MASK)
                                 },
                                 colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = theme.accent)
                             )
                         }
-                        if (idx < BONUS_GAMES.lastIndex) HorizontalDivider(color = Color(0xFF2C2C2E))
+                        if (idx < ALL_GAMES.lastIndex) HorizontalDivider(color = Color(0xFF2C2C2E))
                     }
                 }
             }
@@ -1937,6 +1946,7 @@ private fun ReminderTimeDialDialog(
 private fun FindMyKeyRadarPage(
     ble: TinyKeyBleManager,
     theme: AppThemePalette,
+    isActiveProvider: () -> Boolean,
     isConnected: Boolean,
     isKeyRinging: Boolean,
     onConnectClick: () -> Unit,
@@ -1949,21 +1959,27 @@ private fun FindMyKeyRadarPage(
     val rawKeyRssi by ble.tinyKeyRssi.collectAsState()
     val dualSignalActive by ble.dualSignalActive.collectAsState()
     val finderState by engine.state.collectAsState()
+    val isActiveTab by remember { derivedStateOf { isActiveProvider() } }
 
-    DisposableEffect(isConnected) {
-        engine.start()
-        if (isConnected) {
-            ble.startRssiPolling()
-            ble.setDualFinderEnabled(true)
-        }
-        onDispose {
-            ble.setDualFinderEnabled(false)
-            ble.stopRssiPolling()
-            engine.stop()
+    DisposableEffect(isActiveTab, isConnected) {
+        if (!isActiveTab) {
+            onDispose {}
+        } else {
+            engine.start()
+            if (isConnected) {
+                ble.startRssiPolling()
+                ble.setDualFinderEnabled(true)
+            }
+            onDispose {
+                ble.setDualFinderEnabled(false)
+                ble.stopRssiPolling()
+                engine.stop()
+            }
         }
     }
 
-    LaunchedEffect(rawPhoneRssi, rawKeyRssi, dualSignalActive, isConnected) {
+    LaunchedEffect(isActiveTab, rawPhoneRssi, rawKeyRssi, dualSignalActive, isConnected) {
+        if (!isActiveTab) return@LaunchedEffect
         if (isConnected) {
             engine.onRssiSamples(rawPhoneRssi, rawKeyRssi, dualSignalActive)
         } else {
@@ -1972,8 +1988,8 @@ private fun FindMyKeyRadarPage(
     }
 
     // Subtle proximity haptic pulse when signal is strong or key is ringing
-    LaunchedEffect(isConnected, isKeyRinging, finderState.zoneLabel) {
-        if (!isConnected) return@LaunchedEffect
+    LaunchedEffect(isActiveTab, isConnected, isKeyRinging, finderState.zoneLabel) {
+        if (!isActiveTab || !isConnected) return@LaunchedEffect
         while (true) {
             val intervalMs = when {
                 finderState.zoneLabel == "HERE" -> 320L
@@ -2009,7 +2025,7 @@ private fun FindMyKeyRadarPage(
         animationSpec = tween(260),
         label = "radarColorAnim"
     )
-    val sonarPhase = if (isConnected) {
+    val sonarPhase = if (isActiveTab && isConnected) {
         val sonarInf = rememberInfiniteTransition(label = "sonarRipple")
         val p by sonarInf.animateFloat(
             initialValue = 0f,
@@ -2022,7 +2038,7 @@ private fun FindMyKeyRadarPage(
         )
         p
     } else 0f
-    val bellTilt = if (isKeyRinging) {
+    val bellTilt = if (isActiveTab && isKeyRinging) {
         val bellInf = rememberInfiniteTransition(label = "bellShake")
         val r by bellInf.animateFloat(
             initialValue = -16f,
@@ -2117,148 +2133,166 @@ private fun FindMyKeyRadarPage(
         }
     }
 
-    // AirTag-Inspired Signal Radar + Directional Arrow Card
-    SectionCard(theme.card) {
+    // Clean Precision Finder Card (full circular guidance + emerald proximity lock)
+    val cardGlowBg by animateColorAsState(
+        targetValue = when {
+            !isConnected -> theme.card
+            isHere -> Color(0xFF0D2E18)
+            finderState.zoneLabel == "CLOSE" -> Color(0xFF102417)
+            else -> Color(0xFF151518)
+        },
+        animationSpec = tween(240),
+        label = "finderCardGlowBg"
+    )
+    Surface(
+        color = cardGlowBg,
+        shape = RoundedCornerShape(24.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
+                .padding(horizontal = 16.dp, vertical = 18.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             if (!isConnected) {
                 Button(
                     onClick = onConnectClick,
                     colors = ButtonDefaults.buttonColors(containerColor = theme.accent, contentColor = Color.Black),
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Connect TinyKey to Start Finder", fontWeight = FontWeight.Bold)
                 }
             }
 
+            // Precision Circular Dial
             Box(
-                modifier = Modifier
-                    .size(198.dp)
-                    .padding(2.dp),
+                modifier = Modifier.size(236.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val cx = size.width / 2f
                     val cy = size.height / 2f
-                    val rMax = size.minDimension / 2f - 8f
+                    val rMax = size.minDimension / 2f - 10f
 
-                    // Ambient proximity glow background
+                    // Soft radial halo when close or right here
                     drawCircle(
-                        color = radarColor.copy(alpha = if (isHere) 0.16f else 0.06f),
+                        color = radarColor.copy(alpha = if (isHere) 0.24f else if (isConnected) 0.08f else 0.04f),
                         radius = rMax,
                         center = Offset(cx, cy)
                     )
-                    // Concentric proximity rings
-                    listOf(1.0f, 0.70f, 0.42f).forEach { frac ->
+                    // Subtle inner precision rings
+                    listOf(0.92f, 0.64f, 0.36f).forEach { frac ->
                         drawCircle(
-                            color = radarColor.copy(alpha = 0.28f),
+                            color = radarColor.copy(alpha = if (isHere) 0.38f else 0.20f),
                             radius = rMax * frac,
                             center = Offset(cx, cy),
-                            style = Stroke(width = 2.5f)
+                            style = Stroke(width = 2.0f)
                         )
                     }
 
-                    // 12 x 30-deg scan coverage arcs on outer ring
+                    // 12 outer directional scan segments
                     for (sec in 0 until 12) {
                         val scanned = (finderState.sectorMask and (1 shl sec)) != 0
-                        val startDeg = (sec * 30f) - finderState.phoneYawDeg - 90f - 13f
+                        val startDeg = (sec * 30f) - finderState.phoneYawDeg - 90f - 12f
                         drawArc(
-                            color = if (scanned) radarColor.copy(alpha = 0.85f) else Color(0xFF3A3A3C),
+                            color = if (scanned) radarColor.copy(alpha = 0.88f) else Color(0xFF2C2C2E),
                             startAngle = startDeg,
-                            sweepAngle = 24f,
+                            sweepAngle = 22f,
                             useCenter = false,
                             topLeft = Offset(cx - rMax, cy - rMax),
                             size = Size(rMax * 2f, rMax * 2f),
-                            style = Stroke(width = if (scanned) 6f else 3f, cap = StrokeCap.Round)
+                            style = Stroke(width = if (scanned) 7f else 3.5f, cap = StrokeCap.Round)
                         )
                     }
 
-                    // Expanding GPU sonar pulse rings when connected
+                    // Expanding pulse wave while actively tracking
                     if (isConnected) {
                         listOf(sonarPhase, (sonarPhase + 0.5f) % 1f).forEach { wave ->
-                            val waveAlpha = (1f - wave) * if (isHere || isKeyRinging) 0.44f else 0.30f
+                            val waveAlpha = (1f - wave) * if (isHere || isKeyRinging) 0.48f else 0.28f
                             drawCircle(
                                 color = radarColor.copy(alpha = waveAlpha),
-                                radius = rMax * (0.16f + 0.84f * wave),
+                                radius = rMax * (0.18f + 0.82f * wave),
                                 center = Offset(cx, cy),
                                 style = Stroke(width = 3.5f)
                             )
                         }
                     }
 
-                    // Rotating AirTag-style directional arrow
-                    if (isConnected) {
+                    // Precision directional pointer or center proximity beacon
+                    if (!isConnected) {
+                        drawCircle(color = Color(0xFF3A3A3C), radius = 16f, center = Offset(cx, cy))
+                    } else if (isHere) {
+                        drawCircle(color = Color(0xFF30D158).copy(alpha = 0.32f), radius = rMax * 0.36f, center = Offset(cx, cy))
+                        drawCircle(color = Color(0xFF30D158), radius = 24f, center = Offset(cx, cy))
+                    } else {
                         rotate(degrees = animatedArrowDeg, pivot = Offset(cx, cy)) {
-                            val arrowLen = rMax * (0.48f + finderState.confidence * 0.22f)
-                            val headW = 28f
-                            val arrowColor = radarColor.copy(alpha = (0.42f + finderState.confidence * 0.58f).coerceIn(0.42f, 1f))
+                            val arrowLen = rMax * (0.54f + finderState.confidence * 0.18f)
+                            val headW = 34f
+                            val arrowColor = radarColor.copy(alpha = (0.48f + finderState.confidence * 0.52f).coerceIn(0.48f, 1f))
                             val path = Path().apply {
                                 moveTo(cx, cy - arrowLen)
-                                lineTo(cx + headW, cy - arrowLen + 38f)
-                                lineTo(cx + 10f, cy - arrowLen + 30f)
-                                lineTo(cx + 10f, cy + arrowLen * 0.52f)
-                                lineTo(cx - 10f, cy + arrowLen * 0.52f)
-                                lineTo(cx - 10f, cy - arrowLen + 30f)
-                                lineTo(cx - headW, cy - arrowLen + 38f)
+                                lineTo(cx + headW, cy - arrowLen + 44f)
+                                lineTo(cx + 12f, cy - arrowLen + 34f)
+                                lineTo(cx + 12f, cy + arrowLen * 0.46f)
+                                lineTo(cx - 12f, cy + arrowLen * 0.46f)
+                                lineTo(cx - 12f, cy - arrowLen + 34f)
+                                lineTo(cx - headW, cy - arrowLen + 44f)
                                 close()
                             }
                             drawPath(path = path, color = arrowColor)
                         }
-                    } else {
-                        drawCircle(color = Color(0xFF3A3A3C), radius = 14f, center = Offset(cx, cy))
                     }
                 }
             }
 
-            // Clean AirTag-Style Distance + Proximity Zone + Friendly Instructions
+            // Giant high-contrast Distance + Status + Coaching text
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Text(
                     finderState.estimatedMeters?.let {
-                        if (it < 0.8f) "< 0.8 m" else "~${"%.1f".format(it)} m"
+                        if (it < 0.65f) "Here" else if (it < 1.0f) "< 1 m" else "${"%.1f".format(it)} m"
                     } ?: "--",
                     color = Color.White,
-                    fontSize = 30.sp,
+                    fontSize = 38.sp,
                     fontWeight = FontWeight.Bold
                 )
                 AnimatedContent(
                     targetState = finderState.zoneLabel,
                     transitionSpec = {
-                        (fadeIn(tween(200)) + slideInVertically(tween(200)) { it / 3 }) togetherWith
-                            (fadeOut(tween(140)) + slideOutVertically(tween(140)) { -it / 3 })
+                        (fadeIn(tween(180)) + slideInVertically(tween(180)) { it / 3 }) togetherWith
+                            (fadeOut(tween(120)) + slideOutVertically(tween(120)) { -it / 3 })
                     },
                     label = "finderZoneAnim"
                 ) { zone ->
                     Text(
                         when (zone) {
-                            "HERE" -> "RIGHT HERE"
-                            "CLOSE" -> "CLOSE"
+                            "HERE" -> "WITHIN REACH"
+                            "CLOSE" -> "VERY CLOSE"
                             "NEAR" -> "NEARBY"
                             "FAR" -> "FAR AWAY"
                             else -> "DISCONNECTED"
                         },
                         color = radarColor,
                         fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.8.sp
                     )
                 }
             }
 
             AnimatedContent(
                 targetState = finderState.hintText,
-                transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(150)) },
+                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(130)) },
                 label = "finderHintAnim"
             ) { hint ->
                 Text(
                     hint,
-                    color = if (isHere) Color(0xFF30D158) else Color(0xFFD1D1D6),
+                    color = if (isHere) Color(0xFF30D158) else if (finderState.isWallBlocked) Color(0xFFFF9F0A) else Color(0xFFD1D1D6),
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium
                 )
@@ -2278,7 +2312,7 @@ private fun FindMyKeyRadarPage(
                         containerColor = theme.accent.copy(alpha = 0.16f),
                         contentColor = theme.accent
                     ),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(Icons.Default.MyLocation, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -2287,7 +2321,7 @@ private fun FindMyKeyRadarPage(
                 }
                 OutlinedButton(
                     onClick = { engine.resetScan() },
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.weight(0.75f)
                 ) {
                     Text("Reset Scan", color = Color.White, fontSize = 13.sp)
@@ -2302,8 +2336,15 @@ private fun FindMyKeyRadarPage(
                     rawPhoneRssi = rawPhoneRssi,
                     rawKeyRssi = rawKeyRssi,
                     onDismiss = { showCalDialog = false },
-                    onCalibrated = { phoneMedian, keyMedian ->
+                    onCalibrated20cm = { phoneMedian, keyMedian ->
                         engine.setCalibrated20cm(phoneMedian, keyMedian)
+                    },
+                    onCalibrated2m = { phoneMedian, keyMedian ->
+                        engine.setCalibrated2m(phoneMedian, keyMedian)
+                        showCalDialog = false
+                        Toast.makeText(context, "Room & 20 cm calibrated!", Toast.LENGTH_SHORT).show()
+                    },
+                    onFinishQuick = {
                         showCalDialog = false
                         Toast.makeText(context, "TinyKey calibrated!", Toast.LENGTH_SHORT).show()
                     }
@@ -2321,8 +2362,12 @@ private fun FindKeyCalibrateDialog(
     rawPhoneRssi: Int?,
     rawKeyRssi: Int?,
     onDismiss: () -> Unit,
-    onCalibrated: (Float, Float?) -> Unit
+    onCalibrated20cm: (Float, Float?) -> Unit,
+    onCalibrated2m: (Float, Float?) -> Unit,
+    onFinishQuick: () -> Unit
 ) {
+    // step 1 = 20 cm anchor, step 2 = optional 2 m room/wall fit
+    var calStep by remember { mutableIntStateOf(1) }
     var sampling by remember { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
     val phoneSamples = remember { mutableStateListOf<Int>() }
@@ -2330,29 +2375,35 @@ private fun FindKeyCalibrateDialog(
     val latestPhoneRssi by rememberUpdatedState(rawPhoneRssi)
     val latestKeyRssi by rememberUpdatedState(rawKeyRssi)
 
-    LaunchedEffect(sampling, isConnected) {
+    LaunchedEffect(sampling, isConnected, calStep) {
         if (!sampling || !isConnected) return@LaunchedEffect
         phoneSamples.clear()
         keySamples.clear()
-        val targetCount = 13
+        val targetCount = 12
         for (i in 1..targetCount) {
             latestPhoneRssi?.let { phoneSamples.add(it) }
             if (dualSignalActive) latestKeyRssi?.let { keySamples.add(it) }
             progress = i / targetCount.toFloat()
-            kotlinx.coroutines.delay(190L)
+            kotlinx.coroutines.delay(180L)
         }
         val phoneMedian = if (phoneSamples.isNotEmpty()) {
             val s = phoneSamples.sorted()
             s[s.size / 2].toFloat()
         } else {
-            (latestPhoneRssi ?: -50).toFloat()
+            (latestPhoneRssi ?: if (calStep == 1) -50 else -74).toFloat()
         }
         val keyMedian = if (dualSignalActive && keySamples.isNotEmpty()) {
             val s = keySamples.sorted()
             s[s.size / 2].toFloat()
         } else null
         sampling = false
-        onCalibrated(phoneMedian, keyMedian)
+        if (calStep == 1) {
+            onCalibrated20cm(phoneMedian, keyMedian)
+            calStep = 2
+            progress = 0f
+        } else {
+            onCalibrated2m(phoneMedian, keyMedian)
+        }
     }
 
     Dialog(onDismissRequest = { if (!sampling) onDismiss() }) {
@@ -2366,22 +2417,45 @@ private fun FindKeyCalibrateDialog(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text("Calibrate TinyKey (20 cm)", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                Image(
-                    painter = painterResource(id = R.drawable.ic_calibrate_20cm),
-                    contentDescription = "Place TinyKey 20 cm above upper side of phone",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.size(168.dp)
-                )
                 Text(
-                    "Place TinyKey 20 cm directly above the upper edge of your phone, keeping both still.",
-                    color = Color(0xFFD1D1D6),
-                    fontSize = 13.sp
+                    if (calStep == 1) "Step 1: Close Reference (20 cm)" else "Step 2: Room Accuracy (2 m)",
+                    color = Color.White,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold
                 )
+                if (calStep == 1) {
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_calibrate_20cm),
+                        contentDescription = "Place TinyKey 20 cm above upper side of phone",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.size(160.dp)
+                    )
+                    Text(
+                        "Place TinyKey 20 cm directly above the top edge of your phone and keep both still.",
+                        color = Color(0xFFD1D1D6),
+                        fontSize = 13.sp
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(84.dp)
+                            .clip(CircleShape)
+                            .background(theme.accent.copy(alpha = 0.14f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.MyLocation, contentDescription = null, tint = theme.accent, modifier = Modifier.size(40.dp))
+                    }
+                    Text(
+                        "20 cm saved! Optionally step ~2 m away (normal room distance) and measure for exact wall/room accuracy, or finish now.",
+                        color = Color(0xFFD1D1D6),
+                        fontSize = 13.sp
+                    )
+                }
                 Text(
                     if (!isConnected) "Connect TinyKey first to calibrate"
-                    else if (sampling) "Hold steady while calibrating..."
-                    else "TinyKey connected — ready to calibrate",
+                    else if (sampling) "Hold steady while measuring..."
+                    else if (calStep == 1) "Ready to measure 20 cm"
+                    else "Stand ~2 m from TinyKey, or tap Done",
                     color = if (isConnected) theme.accent else Color(0xFFFF453A),
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold
@@ -2398,8 +2472,14 @@ private fun FindKeyCalibrateDialog(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End
                 ) {
-                    TextButton(onClick = onDismiss, enabled = !sampling) {
-                        Text("Cancel", color = Color(0xFF8E8E93))
+                    if (calStep == 1) {
+                        TextButton(onClick = onDismiss, enabled = !sampling) {
+                            Text("Cancel", color = Color(0xFF8E8E93))
+                        }
+                    } else {
+                        TextButton(onClick = onFinishQuick, enabled = !sampling) {
+                            Text("Done (Skip 2 m)", color = Color(0xFF8E8E93))
+                        }
                     }
                     Spacer(Modifier.width(8.dp))
                     Button(
@@ -2407,7 +2487,12 @@ private fun FindKeyCalibrateDialog(
                         enabled = isConnected && !sampling,
                         colors = ButtonDefaults.buttonColors(containerColor = theme.accent, contentColor = Color.Black)
                     ) {
-                        Text(if (sampling) "Calibrating..." else "Start Calibration", fontWeight = FontWeight.Bold)
+                        Text(
+                            if (sampling) "Measuring..."
+                            else if (calStep == 1) "Measure 20 cm"
+                            else "Measure 2 m",
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                 }
             }

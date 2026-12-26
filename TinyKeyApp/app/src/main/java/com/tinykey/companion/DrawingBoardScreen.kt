@@ -68,9 +68,9 @@ fun DrawingBoardScreen(
     textBoxes: SnapshotStateList<OledTextBox>,
     onAnimChange: (HomeAnimStyle) -> Unit,
     onSaveFace: (name: String, bytes1024: ByteArray, withClock: Boolean) -> Unit,
-    onApplyToTinyKey: (bytes1024: ByteArray, withClock: Boolean) -> Unit
+    onApplyToTinyKey: (bytes1024: ByteArray, withClock: Boolean) -> Unit,
+    isActiveProvider: () -> Boolean = { true }
 ) {
-    val tickMs by tickMsFlow.collectAsState()
     val undoStack = remember { mutableStateListOf<BooleanArray>() }
     val redoStack = remember { mutableStateListOf<BooleanArray>() }
     var selectedBoxId by remember { mutableStateOf<Long?>(null) }
@@ -88,6 +88,11 @@ fun DrawingBoardScreen(
     var dragCurrPx by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var showPreviewModal by remember { mutableStateOf(false) }
     var faceName by remember { mutableStateOf("My Drawing") }
+
+    val needsAnimTicks by remember(animStyle, showPreviewModal) {
+        derivedStateOf { isActiveProvider() && (animStyle != HomeAnimStyle.NONE || showPreviewModal) }
+    }
+    val tickMs = if (needsAnimTicks) tickMsFlow.collectAsState().value else 0L
 
     fun pushUndo(snapshot: BooleanArray) {
         if (undoStack.size >= 30) undoStack.removeAt(0)

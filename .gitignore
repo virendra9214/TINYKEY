@@ -12,6 +12,7 @@ TinyKeyApp/*/build/
 *.class
 
 # Arduino / OS temporary files
+build/
 *.bak
 *.tmp
 .DS_Store

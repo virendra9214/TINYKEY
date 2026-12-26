@@ -1,8 +1,9 @@
 package com.tinykey.companion
 
 import android.graphics.Bitmap
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -28,6 +29,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -45,16 +47,29 @@ fun TinyKeyDevicePreview(
     modifier: Modifier = Modifier,
     sizeDp: Dp = 250.dp
 ) {
+    val context = LocalContext.current
+    val cachedBody = remember(context) {
+        (context.applicationContext as? TinyKeyApplication)?.preloadedDeviceImageBitmap
+    }
     Box(
         modifier = modifier.size(sizeDp),
         contentAlignment = Alignment.TopStart
     ) {
-        Image(
-            painter = painterResource(id = R.drawable.tinykey_white_front),
-            contentDescription = "White TinyKey Device Preview",
-            contentScale = ContentScale.Fit,
-            modifier = Modifier.fillMaxSize()
-        )
+        if (cachedBody != null) {
+            Image(
+                bitmap = cachedBody,
+                contentDescription = "White TinyKey Device Preview",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Image(
+                painter = painterResource(id = R.drawable.tinykey_white_front),
+                contentDescription = "White TinyKey Device Preview",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
         Image(
             bitmap = oledBitmap.asImageBitmap(),
             contentDescription = "128x64 OLED Preview",
@@ -68,7 +83,7 @@ fun TinyKeyDevicePreview(
 }
 
 @Composable
-fun AppleSettingsRow(
+fun SettingsListRow(
     icon: ImageVector,
     iconBg: Color,
     title: String,
@@ -79,8 +94,8 @@ fun AppleSettingsRow(
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val pressScale by animateFloatAsState(
-        targetValue = if (isPressed) 0.97f else 1f,
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = 700f),
+        targetValue = if (isPressed) 0.985f else 1f,
+        animationSpec = tween(durationMillis = 80, easing = FastOutSlowInEasing),
         label = "settingsRowScale"
     )
     Row(

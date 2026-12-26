@@ -6,6 +6,8 @@ import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Log
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -33,9 +35,15 @@ class TinyKeyApplication : Application() {
     private val _tickMs = MutableStateFlow(System.currentTimeMillis())
     val tickMs: StateFlow<Long> = _tickMs
 
+    private val _minuteBucket = MutableStateFlow(System.currentTimeMillis() / 60000L)
+    val minuteBucket: StateFlow<Long> = _minuteBucket
+
     val preloadedFacePreviews = ConcurrentHashMap<WatchFaceStyle, Bitmap>()
     @Volatile
     var preloadedDeviceBody: Bitmap? = null
+        private set
+    @Volatile
+    var preloadedDeviceImageBitmap: ImageBitmap? = null
         private set
 
     override fun onCreate() {
@@ -51,14 +59,16 @@ class TinyKeyApplication : Application() {
             }
         }
 
-        // Background preloading: installed app list + static watch face previews + lightweight ticker
+        // Stagger heavy background preloading well past cold-start frame 1
         appScope.launch(Dispatchers.IO) {
+            delay(1600)
             val pm = packageManager
             val loaded = runCatching {
                 pm.getInstalledApplications(0)
                     .filter { info ->
                         info.packageName != packageName &&
-                            (pm.getLaunchIntentForPackage(info.packageName) != null || (info.flags and ApplicationInfo.FLAG_SYSTEM) == 0)
+                            ((info.flags and ApplicationInfo.FLAG_SYSTEM) == 0 ||
+                                pm.getLaunchIntentForPackage(info.packageName) != null)
                     }
                     .map { info -> info.packageName to pm.getApplicationLabel(info).toString() }
                     .sortedBy { it.second.lowercase() }
@@ -67,16 +77,23 @@ class TinyKeyApplication : Application() {
         }
 
         appScope.launch(Dispatchers.Default) {
-            // Decode high-res device preview chassis and pre-warm ALL 16 watch face thumbnails in RAM
+            // Delay bitmap decode/pre-render briefly so first UI frame draws immediately
+            delay(450)
             preloadedDeviceBody = runCatching {
                 BitmapFactory.decodeResource(resources, R.drawable.tinykey_white_front)
             }.getOrNull()
+            preloadedDeviceImageBitmap = preloadedDeviceBody?.asImageBitmap()
             WatchFaceStyle.entries.forEach { fs ->
                 preloadedFacePreviews[fs] = OledBitmapEngine.renderWatchFacePreview(fs, HomeAnimStyle.NONE, false, null)
             }
             while (true) {
                 delay(250)
-                _tickMs.value = System.currentTimeMillis()
+                val now = System.currentTimeMillis()
+                _tickMs.value = now
+                val min = now / 60000L
+                if (min != _minuteBucket.value) {
+                    _minuteBucket.value = min
+                }
             }
         }
     }
